@@ -2,7 +2,7 @@
 
 Crédit **St0rn**
 
-Le simulateur inspecte un processus Windows par nom ou par PID. Il dispose de **dix modules locaux** et d’un **audit Sysmon facultatif**. Le rapport affiche les signaux observés, les contrôles tentés et les diagnostics disponibles.
+Le simulateur analyse un exécutable sur disque puis l’exécute pour inspecter son processus, ou inspecte un processus Windows par nom ou PID. Il dispose de **dix modules dynamiques**, d’un **antivirus statique** et d’un **audit Sysmon facultatif**. Le rapport affiche les signaux observés, les contrôles tentés et les diagnostics disponibles.
 
 ## Compiler et afficher l’aide
 
@@ -34,10 +34,12 @@ En cas d’erreur SDK, `DIAGNOSTIC-SDK.md` contient la vérification des en-têt
 
 ## Lancer un scan
 
-Le mode démonstration lance une instance intégrée, l’analyse par PID et l’arrête à la fin. Il accepte les options de module, de suivi continu et d’export.
+Le scan de fichier effectue d’abord les contrôles statiques en lecture seule, lance ensuite le fichier, inspecte le processus et termine celui-ci s’il est encore actif. Cette commande exécute donc réellement la cible : utilise uniquement un fichier dont l’exécution est autorisée dans un environnement adapté. Le fichier n’est pas modifié.
 
 ```cmd
-bin\edr_sim.exe --scan -m memory -o demo.json
+bin\edr_sim.exe --scan "C:\tests\exemple.exe" -o rapport.json
+bin\edr_sim.exe --scan "C:\tests\exemple.exe" --rules regles.txt -o rapport.json
+bin\edr_sim.exe --compare 1234 5678 -m all,sysmon -o comparaison.json
 ```
 
 Ouvre le Bloc-notes avant d’exécuter les exemples. Dans PowerShell, préfixe le chemin de l’exécutable par `.\`.
@@ -62,7 +64,9 @@ echo %ERRORLEVEL%
 | Option courte | Option longue | Effet |
 |---|---|---|
 | `-h` | `--help` | Affiche l’aide colorée, la syntaxe, les modules et les codes de sortie. |
-| — | `--scan` | Démarre la cible de démonstration intégrée à la place du paramètre nom ou PID. |
+| — | `--scan <exécutable>` | Analyse le fichier, l’exécute, inspecte le processus puis le termine. Incompatible avec le suivi continu. |
+| — | `--compare <A> <B>` | Inspecte deux processus actifs par nom ou PID avec les mêmes modules, puis compare leurs Evasion scores et détections. Incompatible avec `--scan` et le suivi continu. |
+| — | `--rules <fichier>` | Charge des règles locales `sha256:` et `hex:`; les lignes vides, commentaires `#` et libellés sont acceptés. |
 | `-c` | `--continuous` | Répète le scan sur le même processus. Le suivi s’arrête à sa fermeture ou avec `Ctrl+C`. |
 | `-i <ms>` | `--interval <ms>` | Attend entre les scans. La valeur par défaut est 5 000 ms, entre 100 et 3 600 000 ms. |
 | `-n <n>` | `--max-scans <n>` | Limite le nombre de scans en mode continu. `0` signifie une durée illimitée. |
@@ -70,67 +74,62 @@ echo %ERRORLEVEL%
 | `-o <fichier>` | `--output <fichier>` | Écrit en JSON si le nom finit par `.json`. Les autres extensions produisent un rapport texte. |
 | `-v` | `--verbose` | Affiche les diagnostics des modules dans le terminal. Les rapports exportés incluent ces diagnostics. |
 
-Les dix modules locaux sont actifs par défaut. Ajoute `sysmon` à la liste pour lire le journal, par exemple `-m all,sysmon`. Le suivi continu affiche les scans successifs et exporte le dernier rapport.
+Les dix modules dynamiques sont actifs par défaut. Ajoute `sysmon` à la liste pour lire le journal, par exemple `-m all,sysmon`. Le suivi continu affiche les scans successifs et exporte un rapport consolidé de toute la session.
 
 ## Détections
 
-Les niveaux identifient la priorité du signal. Une alerte `CRITICAL` mérite une revue prioritaire. `HIGH` signale une anomalie forte, `MEDIUM` un indice à corroborer, `LOW` un contexte à examiner et `INFO` une observation ou un diagnostic. Le niveau d’un signal seul ne qualifie pas le processus.
+Chaque signal exploitable reçoit une pénalité retranchée de l’Evasion score. Les observations informatives et les diagnostics ont une pénalité nulle.
 
 Les codes ci-dessous correspondent aux catégories que le programme peut émettre. Un même code peut couvrir plusieurs signaux ou provenir de deux modules.
 
-| Module | Catégorie | Signal émis | Niveau |
+| Module | Catégorie | Signal émis | Pénalité d’évasion |
 |---|---|---|---|
-| `memory` | `MEMORY:RWX_PAGE` | Page mémoire accessible en lecture, écriture et exécution. | HIGH |
-| `memory` | `MEMORY:UNBACKED_EXEC` | Mémoire privée exécutable sans fichier associé identifié. | MEDIUM |
-| `memory` | `MEMORY:UNBACKED_EXEC` | Zone exécutable pour laquelle le module n’a pas identifié de fichier de mappage. | HIGH |
-| `memory` | `MEMORY:SHELLCODE` | Correspondance avec une signature de code en mémoire. Le rapport précise le nom du motif reconnu. | CRITICAL |
-| `memory` | `SYSCALL:DIRECT` | Séquence associée à un appel système dans une zone mémoire considérée atypique. | CRITICAL |
-| `ntdll` | `INTEGRITY:NTDLL_PATCH` | Référence sur disque de NTDLL illisible. Cette entrée documente un problème de comparaison. | INFO |
-| `ntdll` | `INTEGRITY:NTDLL_PATCH` | Différence sur le code d’une fonction surveillée de NTDLL entre la mémoire et le fichier de référence. | CRITICAL |
-| `ntdll` | `INTEGRITY:NTDLL_PATCH` | Écarts observés dans la section de code `.text` de NTDLL. | HIGH ou CRITICAL |
-| `etw` | `INTEGRITY:ETW_PATCH` | Modification du code d’une routine ETW surveillée. Le rapport indique la routine concernée. | CRITICAL |
-| `amsi` | `INTEGRITY:AMSI_PATCH` | Modification du code d’une fonction AMSI surveillée. | CRITICAL |
-| `amsi` | `INTEGRITY:AMSI_PATCH` | Écart dans la section de données `.data` du module AMSI. | HIGH |
-| `thread` | `THREAD:SUSPICIOUS` | Adresse de départ d’un thread sans module chargé correspondant identifié. | CRITICAL |
-| `thread` | `ANTIDEBUG:HWBP` | Indice de points d’arrêt matériels dans le contexte d’un thread. | MEDIUM |
-| `module` | `MODULE:STOMPING` | Modification importante de la section de code d’un module par rapport au fichier. | CRITICAL |
-| `module` | `MODULE:STOMPING` | Modification partielle observée dans la section de code. | MEDIUM |
-| `module` | `MODULE:UNSIGNED` | Windows n’a pas trouvé de signature intégrée ou de catalogue enregistré lors de la vérification. | LOW |
-| `module` | `MODULE:SIGNATURE_UNTRUSTED` | La validation de la signature renvoie un verdict de confiance défavorable. | MEDIUM |
-| `module` | `MODULE:FILE_MISSING` | Le chemin sur disque d’un module chargé est introuvable. | MEDIUM |
-| `syscall` | `SYSCALL:DIRECT` | Instruction d’appel système observée dans une zone considérée non standard. | HIGH |
-| `syscall` | `SYSCALL:STUB` | Séquence reconnue comme un stub d’appel système. | CRITICAL |
-| `behavior` | `BEHAVIOR:SUSPICIOUS` | Jeton du processus marqué comme élevé. | LOW |
-| `behavior` | `BEHAVIOR:SUSPICIOUS` | Processus enfant observé. Le rapport fournit son nom et son PID. | MEDIUM |
-| `antidebug` | `ANTIDEBUG:PEB` | Indicateur de débogage déclaré dans le PEB. | INFO |
-| `antidebug` | `ANTIDEBUG:PEB` | Indicateurs de débogage liés au tas, observés via `NtGlobalFlag`. | LOW |
-| `antidebug` | `ANTIDEBUG:DEBUGGER_PRESENT` | Windows signale un débogueur attaché via son API documentée. | INFO |
-| `callstack` | `STACK:UNBACKED` | Pointeur d’instruction d’un thread hors des plages de modules identifiées. | CRITICAL |
-| `callstack` | `STACK:UNBACKED` | Pointeurs potentiellement exécutables observés dans la pile brute. | HIGH |
-| `sysmon` | `THREAD:INJECTION` | Événement 8 signalant une création de thread interprocessus. | MEDIUM |
-| `sysmon` | `BEHAVIOR:PROCESS_ACCESS_EVENT` | Événement 10 signalant un accès au processus. Une application légitime peut produire cette observation. | INFO |
-| `sysmon` | `INTEGRITY:PROCESS_TAMPERING` | Événement 25 signalant une manipulation de l’image du processus. | HIGH |
+| `memory` | `MEMORY:RWX_PAGE` | Page mémoire accessible en lecture, écriture et exécution. | `-35` |
+| `memory` | `MEMORY:UNBACKED_EXEC` | Mémoire privée exécutable sans fichier associé identifié. | `-35` |
+| `memory` | `MEMORY:UNBACKED_EXEC` | Zone exécutable pour laquelle le module n’a pas identifié de fichier de mappage. | `-35` |
+| `memory` | `MEMORY:SHELLCODE` | Correspondance avec une signature de code en mémoire. Le rapport précise le nom du motif reconnu. | `-50` |
+| `memory` | `SYSCALL:DIRECT` | Séquence associée à un appel système dans une zone mémoire considérée atypique. | `-35` |
+| `ntdll` | `INTEGRITY:NTDLL_PATCH` | Référence sur disque de NTDLL illisible. Cette entrée documente un problème de comparaison. | `0` |
+| `ntdll` | `INTEGRITY:NTDLL_PATCH` | Différence sur le code d’une fonction surveillée de NTDLL entre la mémoire et le fichier de référence. | `-50` |
+| `ntdll` | `INTEGRITY:NTDLL_PATCH` | Écarts observés dans la section de code `.text` de NTDLL. | `-50` |
+| `etw` | `INTEGRITY:ETW_PATCH` | Modification du code d’une routine ETW surveillée. Le rapport indique la routine concernée. | `-50` |
+| `amsi` | `INTEGRITY:AMSI_PATCH` | Modification du code d’une fonction AMSI surveillée. | `-50` |
+| `amsi` | `INTEGRITY:AMSI_PATCH` | Écart dans la section de données `.data` du module AMSI. | `-50` |
+| `thread` | `THREAD:SUSPICIOUS` | Adresse de départ d’un thread sans module chargé correspondant identifié. | `-35` |
+| `thread` | `ANTIDEBUG:HWBP` | Indice de points d’arrêt matériels dans le contexte d’un thread. | `-20` |
+| `module` | `MODULE:STOMPING` | Modification importante de la section de code d’un module par rapport au fichier. | `-50` |
+| `module` | `MODULE:STOMPING` | Modification partielle observée dans la section de code. | `-50` |
+| `module` | `MODULE:UNSIGNED` | Windows n’a pas trouvé de signature intégrée ou de catalogue enregistré lors de la vérification. | `-20` |
+| `module` | `MODULE:SIGNATURE_UNTRUSTED` | La validation de la signature renvoie un verdict de confiance défavorable. | `-35` |
+| `module` | `MODULE:FILE_MISSING` | Le chemin sur disque d’un module chargé est introuvable. | `-20` |
+| `syscall` | `SYSCALL:DIRECT` | Instruction d’appel système observée dans une zone considérée non standard. | `-35` |
+| `syscall` | `SYSCALL:STUB` | Séquence reconnue comme un stub d’appel système. | `-50` |
+| `behavior` | `BEHAVIOR:SUSPICIOUS` | Jeton du processus marqué comme élevé. | `-20` |
+| `behavior` | `BEHAVIOR:SUSPICIOUS` | Processus enfant observé. Le rapport fournit son nom et son PID. | `-20` |
+| `antidebug` | `ANTIDEBUG:PEB` | Indicateur de débogage déclaré dans le PEB. | `0` |
+| `antidebug` | `ANTIDEBUG:PEB` | Indicateurs de débogage liés au tas, observés via `NtGlobalFlag`. | `-20` |
+| `antidebug` | `ANTIDEBUG:DEBUGGER_PRESENT` | Windows signale un débogueur attaché via son API documentée. | `0` |
+| `callstack` | `STACK:UNBACKED` | Pointeur d’instruction d’un thread hors des plages de modules identifiées. | `-50` |
+| `callstack` | `STACK:UNBACKED` | Pointeurs potentiellement exécutables observés dans la pile brute. | `-50` |
+| `sysmon` | `THREAD:INJECTION` | Événement 8 signalant une création de thread interprocessus. | `-50` |
+| `sysmon` | `BEHAVIOR:PROCESS_ACCESS_EVENT` | Événement 10 signalant un accès au processus. Une application légitime peut produire cette observation. | `0` |
+| `sysmon` | `INTEGRITY:PROCESS_TAMPERING` | Événement 25 signalant une manipulation de l’image du processus. | `-50` |
+| `sysmon` | `MODULE:SYSMON_IMAGE_LOAD` | Événement 7 rapproché du PID et de l’heure de création du processus. | `0` |
+| `antivirus statique` | `ANTIVIRUS:IOC_MATCH` | SHA-256 du fichier identique à une règle locale. | `-100` |
+| `antivirus statique` | `ANTIVIRUS:SIGNATURE_MATCH` | Séquence d’octets identique à une signature locale `hex:`. | `-100` |
+| `antivirus statique` | `ANTIVIRUS:PE_ANOMALY` | PE invalide ou tronqué, ou fichier sans signature Authenticode. | `-20` |
+| `antivirus statique` | `ANTIVIRUS:EXTENSION_MISMATCH` | Extension `.exe`/`.dll` incohérente avec le contenu PE, ou contenu PE sous une autre extension. | `-20` |
+| `antivirus statique` | `ANTIVIRUS:SIGNATURE_UNTRUSTED` | Verdict Authenticode défavorable. | `-35` |
 
 ### Couverture du socle et observations supplémentaires
 
 - **Mémoire et intégrité.** L’analyse locale couvre les permissions mémoire, les signatures, les plages exécutables, la comparaison de code avec le fichier sur disque et la comparaison de données AMSI. Les contrôles ETW visent `EtwEventWrite`, `EtwEventRegister`, `NtTraceEvent` et `NtTraceControl`. Les contrôles AMSI visent `AmsiScanBuffer`, `AmsiOpenSession` et `AmsiScanString`.
 - **Pile et débogage.** L’inspecteur de pile lit le contexte et des emplacements de la pile brute. Il reprend le thread après l’inspection. Le rapport décrit des pointeurs candidats, avec l’indicateur de tas issu de `NtGlobalFlag` présenté dans le module de débogage.
 - **Fichiers des modules.** L’audit Authenticode examine la signature intégrée puis consulte les catalogues locaux lorsque nécessaire. Il utilise le cache Windows et présente une vérification indisponible comme un diagnostic. Un verdict de confiance dépend du fichier accessible et des données de confiance locales. [Microsoft Learn — Authenticode](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/authenticode)
-- **Événements de processus.** `sysmon` lit le journal existant `Microsoft-Windows-Sysmon/Operational` et rapproche le PID des événements avec l’heure de démarrage du processus. Chaque scan examine au plus 128 enregistrements correspondants sur les dernières 24 heures. Les événements peuvent réapparaître dans des scans successifs. Le module dépend des événements 8, 10 et 25 effectivement collectés et des droits de lecture du journal. [Microsoft Learn — Événements Sysmon](https://learn.microsoft.com/fr-fr/windows/security/operating-system-security/sysmon/sysmon-events)
+- **Événements de processus.** `sysmon` lit le journal existant `Microsoft-Windows-Sysmon/Operational` et rapproche le PID des événements avec l’heure de démarrage du processus. Chaque scan examine au plus 128 enregistrements correspondants sur les dernières 24 heures. Les événements peuvent réapparaître dans des scans successifs puis sont dédupliqués dans le bilan. Le module dépend des événements 7, 8, 10 et 25 effectivement collectés et des droits de lecture du journal. [Microsoft Learn — Événements Sysmon](https://learn.microsoft.com/fr-fr/windows/security/operating-system-security/sysmon/sysmon-events)
 - **Intégrité de l’analyse.** Les listes de modules adaptent la taille de leur tampon. Le parseur PE vérifie les bornes des en-têtes, des sections et des exports avant d’utiliser leurs données.
 
-### Catégories déclarées
-
-Ces noms existent dans le modèle de rapport. Le code actuel les réserve à de futurs signaux.
-
-| Domaine | Catégories déclarées |
-|---|---|
-| Injection et pile | `INJECTION:APC`, `INJECTION:HOLLOW`, `STACK:SPOOFED` |
-| Débogage et environnement | `ANTIDEBUG:TIMING`, `SANDBOX:DETECT` |
-| Contenu et exécution | `EVASION:STRING_OBFS`, `EVASION:ENCRYPTED`, `EVASION:SLEEP_CRYPT`, `EVASION:HEAVENS_GATE` |
-| Politique | `POLICY:APPLOCKER` |
-
-Le signal Sysmon sur l’image utilise `INTEGRITY:PROCESS_TAMPERING`, la catégorie correspondant à la provenance de l’observation. Les contrôles locaux ETW et AMSI comparent l’intégrité du code ou des données. La lecture d’événements est assurée séparément par le module Sysmon.
+Le tableau ne répertorie que les catégories réellement émises par l’implémentation. Le signal Sysmon sur l’image utilise `INTEGRITY:PROCESS_TAMPERING`, la catégorie correspondant à la provenance de l’observation. Les contrôles locaux ETW et AMSI comparent l’intégrité du code ou des données. La lecture d’événements est assurée séparément par le module Sysmon.
 
 ## Lire le rapport
 
@@ -142,9 +141,34 @@ Le signal Sysmon sur l’image utilise `INTEGRITY:PROCESS_TAMPERING`, la catégo
 | `status`, `win32_error` | État du scan et code Win32 disponible. |
 | `checks_attempted`, `alerts_count` | Sommes des contrôles tentés et des détections comptabilisées. Plusieurs alertes peuvent accompagner un contrôle. |
 | `modules[]` | Nom, compteurs, durée, diagnostics et alertes de chaque module. |
-| `modules[].alerts[]` | Niveau, catégorie, description, détails, adresse, identifiant de thread et horodatage lorsque renseignés. |
+| `modules[].alerts[]` | Catégorie, pénalité d’évasion, description, détails, adresse, identifiant de thread et horodatage. Le champ historique `severity` reste exporté pour compatibilité. |
+| `summary.evasion_score_percent` | Evasion score de 0 à 100 %, ou `null` si aucun contrôle exploitable n’a abouti. |
+| `summary.deduplicated_alerts[]` | Pénalité d’évasion, catégorie, module, cible, élément observé, occurrences et premier/dernier horodatage. |
 
-Le bilan affiche deux compteurs, celui des alertes et celui des contrôles tentés. Une entrée de diagnostic peut être présente dans un module sans augmenter son total de détections, notamment lorsque la référence NTDLL est illisible. Lis le statut et les diagnostics avec les totaux.
+Le bilan conserve les champs historiques des alertes pour les consommateurs existants, mais utilise un **Evasion score** plutôt qu’une sévérité pour son évaluation globale. `0 %` signifie que les contrôles activés rendent la cible très détectable; `100 %` signifie qu’aucun de ces contrôles n’a produit de signal exploitable. Il s’agit d’une mesure relative à la couverture du simulateur, pas d’une garantie d’indétectabilité face à un EDR réel.
+
+Le calcul commence à `100 %` et retire une seule fois la pénalité de chaque observation dédupliquée :
+
+| Pénalité | Signaux |
+|---:|---|
+| `-100` | Correspondance positive avec une empreinte IOC ou une signature locale. |
+| `-50` | Shellcode, hook/patch d’intégrité, module stomping, injection, altération de processus, pile non rattachée ou stub syscall. |
+| `-35` | Mémoire RWX/non rattachée, thread suspect, syscall direct ou signature non approuvée. |
+| `-20` | Anomalie PE/extension, module non signé ou absent, comportement suspect ou anti-débogage. |
+| `-10` | Autre signal exploitable non classé ci-dessus. |
+| `0` | Observation informative et diagnostic technique. |
+
+Le résultat est borné entre `0 %` et `100 %`. Les occurrences identiques n’augmentent pas la pénalité. Sans contrôle exploitable, la console et le TXT affichent `indisponible` et le JSON exporte `null`.
+
+### Comparer deux processus
+
+`--compare` produit deux scans indépendants avec la même configuration. La comparaison utilise la catégorie, le module et l’élément observé pour séparer les détections communes de celles propres à A ou B.
+
+```cmd
+bin\edr_sim.exe --compare 1234 5678 -m memory,module -o comparaison.json
+```
+
+Le JSON comparatif contient `mode: "compare"`, `left`, `right`, `evasion_score_delta`, `shared_detections`, `left_only_detections` et `right_only_detections`. Le delta est calculé comme `score B - score A`; une valeur positive indique que B a le meilleur Evasion score.
 
 | Statut | Signification |
 |---|---|
@@ -170,12 +194,12 @@ echo %ERRORLEVEL%
 |---|---|
 | Compilation x64 | `build.bat`, `build-msvc.cmd` |
 | Aide et arguments | `src/main.cpp` |
-| Cible de démonstration | `src/demo_process.hpp` |
 | Exécution et suivi du processus | `src/edr_engine.hpp` |
 | Dix modules locaux | `src/detections.hpp` |
 | Authenticode | `src/signature_checks.hpp` |
 | Journal Sysmon | `src/sysmon_audit.hpp` |
 | Validation des PE | `src/pe_utils.hpp` |
+| Antivirus statique et règles locales | `src/file_scanner.hpp` |
 | Catégories, statuts et exports | `src/telemetry.hpp` |
 | Vérification sur Windows | `tests/smoke-test.ps1` |
 

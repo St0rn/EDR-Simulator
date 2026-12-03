@@ -18,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <tuple>
 #include "colors.hpp"
 
 namespace EDR {
@@ -77,6 +78,12 @@ enum class DetectionCategory {
     BEHAVIOR_SUSPICIOUS,    // General suspicious behavior
     PROCESS_ACCESS_EVENT,
     PROCESS_TAMPERING,
+    FILE_IOC_MATCH,
+    FILE_SIGNATURE_MATCH,
+    FILE_PE_ANOMALY,
+    FILE_EXTENSION_MISMATCH,
+    FILE_SIGNATURE_UNTRUSTED,
+    MODULE_LOAD_EVENT,
 };
 
 inline const char* CategoryToString(DetectionCategory cat) {
@@ -112,6 +119,12 @@ inline const char* CategoryToString(DetectionCategory cat) {
         case DetectionCategory::BEHAVIOR_SUSPICIOUS: return "BEHAVIOR:SUSPICIOUS";
         case DetectionCategory::PROCESS_ACCESS_EVENT: return "BEHAVIOR:PROCESS_ACCESS_EVENT";
         case DetectionCategory::PROCESS_TAMPERING: return "INTEGRITY:PROCESS_TAMPERING";
+        case DetectionCategory::FILE_IOC_MATCH: return "ANTIVIRUS:IOC_MATCH";
+        case DetectionCategory::FILE_SIGNATURE_MATCH: return "ANTIVIRUS:SIGNATURE_MATCH";
+        case DetectionCategory::FILE_PE_ANOMALY: return "ANTIVIRUS:PE_ANOMALY";
+        case DetectionCategory::FILE_EXTENSION_MISMATCH: return "ANTIVIRUS:EXTENSION_MISMATCH";
+        case DetectionCategory::FILE_SIGNATURE_UNTRUSTED: return "ANTIVIRUS:SIGNATURE_UNTRUSTED";
+        case DetectionCategory::MODULE_LOAD_EVENT: return "MODULE:SYSMON_IMAGE_LOAD";
     }
     return "UNKNOWN";
 }
@@ -217,6 +230,76 @@ public:
         return maxSev;
     }
 
+    struct SummaryItem {
+        Severity Level;
+        std::string Category, Module, Target, Observed;
+        unsigned Occurrences;
+        time_t FirstSeen, LastSeen;
+    };
+
+    std::vector<SummaryItem> Summary() const {
+        std::vector<SummaryItem> items;
+        std::map<std::tuple<int, std::string, std::string, std::string>, size_t> index;
+        for (const auto& module : ModuleResults) for (const auto& alert : module.Alerts) {
+            const std::string observed = alert.Details.empty() ? alert.Description : alert.Details;
+            const auto key = std::make_tuple(static_cast<int>(alert.Level),
+                std::string(CategoryToString(alert.Category)), module.ModuleName, observed);
+            const auto found = index.find(key);
+            if (found == index.end()) {
+                index[key] = items.size();
+                items.push_back({alert.Level, CategoryToString(alert.Category), module.ModuleName,
+                    TargetProcess, observed, 1, alert.Timestamp, alert.Timestamp});
+            } else {
+                auto& item = items[found->second];
+                ++item.Occurrences;
+                item.FirstSeen = (std::min)(item.FirstSeen, alert.Timestamp);
+                item.LastSeen = (std::max)(item.LastSeen, alert.Timestamp);
+            }
+        }
+        return items;
+    }
+
+    static int EvasionPenalty(Severity level, const std::string& category) {
+        if (level == Severity::INFO) return 0;
+        if (category == "ANTIVIRUS:IOC_MATCH" ||
+            category == "ANTIVIRUS:SIGNATURE_MATCH") return 100;
+        if (category == "MEMORY:SHELLCODE" ||
+            category == "SYSCALL:STUB" ||
+            category == "INTEGRITY:NTDLL_PATCH" ||
+            category == "INTEGRITY:ETW_PATCH" ||
+            category == "INTEGRITY:AMSI_PATCH" ||
+            category == "MODULE:STOMPING" ||
+            category == "THREAD:INJECTION" ||
+            category == "INTEGRITY:PROCESS_TAMPERING" ||
+            category == "STACK:UNBACKED") return 50;
+        if (category == "MEMORY:RWX_PAGE" ||
+            category == "MEMORY:UNBACKED_EXEC" ||
+            category == "THREAD:SUSPICIOUS" ||
+            category == "SYSCALL:DIRECT" ||
+            category == "MODULE:SIGNATURE_UNTRUSTED" ||
+            category == "ANTIVIRUS:SIGNATURE_UNTRUSTED") return 35;
+        if (category == "ANTIVIRUS:PE_ANOMALY" ||
+            category == "ANTIVIRUS:EXTENSION_MISMATCH" ||
+            category == "MODULE:UNSIGNED" ||
+            category == "MODULE:FILE_MISSING" ||
+            category == "BEHAVIOR:SUSPICIOUS" ||
+            category.rfind("ANTIDEBUG:", 0) == 0) return 20;
+        return 10;
+    }
+
+    static int EvasionPenalty(const SummaryItem& item) {
+        return EvasionPenalty(item.Level, item.Category);
+    }
+
+    int EvasionScore() const {
+        if (TotalChecks() == 0) return -1;
+        int penalties = 0;
+        for (const auto& item : Summary()) {
+            penalties += EvasionPenalty(item);
+        }
+        return (std::max)(0, 100 - penalties);
+    }
+
     // Print formatted report to console
     void Print(bool verbose = false) const {
         char timeStr[64];
@@ -264,9 +347,9 @@ public:
 
             // Print alerts
             for (auto& alert : mod.Alerts) {
-                snprintf(buf, sizeof(buf), "[%s] [%s] %s",
-                    SeverityToString(alert.Level),
-                    CategoryToString(alert.Category),
+                const std::string category = CategoryToString(alert.Category);
+                snprintf(buf, sizeof(buf), "[EVASION -%d] [%s] %s",
+                    EvasionPenalty(alert.Level, category), category.c_str(),
                     alert.Description.c_str());
 
                 switch (alert.Level) {
@@ -322,6 +405,15 @@ public:
         }
 
         PrintDetectionSummary(totalDet, totalChk);
+        PrintSubSection("Bilan deduplique:");
+        for (const auto& item : Summary()) {
+            snprintf(buf, sizeof(buf), "[-%d] [%s] %s | %s | %s | x%u",
+                EvasionPenalty(item), item.Category.c_str(), item.Module.c_str(),
+                item.Target.c_str(), item.Observed.c_str(), item.Occurrences);
+            PrintWarn(buf);
+        }
+        if (EvasionScore() < 0) PrintInfo("Evasion score: indisponible");
+        else { snprintf(buf, sizeof(buf), "Evasion score: %d%%", EvasionScore()); PrintInfo(buf); }
     }
 
     static std::string EscapeJSON(const std::string& input) {
@@ -379,8 +471,10 @@ public:
             f << "],\"alerts\":[";
             for (size_t j = 0; j < mod.Alerts.size(); ++j) {
                 const auto& a = mod.Alerts[j];
+                const std::string category = CategoryToString(a.Category);
                 f << (j ? "," : "") << "{\"severity\":\"" << SeverityToString(a.Level)
-                  << "\",\"category\":\"" << CategoryToString(a.Category)
+                  << "\",\"evasion_penalty\":" << EvasionPenalty(a.Level, category)
+                  << ",\"category\":\"" << category
                   << "\",\"description\":\"" << EscapeJSON(a.Description)
                   << "\",\"details\":\"" << EscapeJSON(a.Details)
                   << "\",\"address\":" << a.Address
@@ -389,7 +483,22 @@ public:
             }
             f << "]}" << (i + 1 < ModuleResults.size() ? "," : "") << "\n";
         }
-        f << "  ]\n}\n";
+        f << "  ],\n  \"summary\": {\n    \"evasion_score_percent\": ";
+        if (EvasionScore() < 0) f << "null"; else f << EvasionScore();
+        f << ",\n    \"deduplicated_alerts\": [";
+        const auto summary = Summary();
+        for (size_t i = 0; i < summary.size(); ++i) {
+            const auto& item = summary[i];
+            f << (i ? "," : "") << "{\"evasion_penalty\":" << EvasionPenalty(item)
+              << ",\"category\":\"" << EscapeJSON(item.Category)
+              << "\",\"module\":\"" << EscapeJSON(item.Module)
+              << "\",\"target\":\"" << EscapeJSON(item.Target)
+              << "\",\"observed\":\"" << EscapeJSON(item.Observed)
+              << "\",\"occurrences\":" << item.Occurrences
+              << ",\"first_seen_unix\":" << item.FirstSeen
+              << ",\"last_seen_unix\":" << item.LastSeen << "}";
+        }
+        f << "]\n  }\n}\n";
         f.close();
         return !f.fail();
     }
@@ -419,9 +528,9 @@ public:
             }
 
             for (auto& alert : mod.Alerts) {
-                fprintf(f, "  [%s] [%s] %s\n",
-                    SeverityToString(alert.Level),
-                    CategoryToString(alert.Category),
+                const std::string category = CategoryToString(alert.Category);
+                fprintf(f, "  [EVASION -%d] [%s] %s\n",
+                    EvasionPenalty(alert.Level, category), category.c_str(),
                     alert.Description.c_str());
                 if (!alert.Details.empty())
                     fprintf(f, "    Detail: %s\n", alert.Details.c_str());
@@ -434,6 +543,16 @@ public:
         int totalDet = TotalDetections();
         int totalChk = TotalChecks();
         fprintf(f, "SUMMARY: %d alerts, %d heuristic checks attempted\n", totalDet, totalChk);
+        fprintf(f, "EVASION SCORE: ");
+        if (EvasionScore() < 0) fprintf(f, "indisponible\n");
+        else fprintf(f, "%d%%\n", EvasionScore());
+        fprintf(f, "DEDUPLICATED DETECTIONS\n");
+        for (const auto& item : Summary()) {
+            fprintf(f, "  [-%d] [%s] Module=%s Target=%s Observed=%s Occurrences=%u First=%lld Last=%lld\n",
+                EvasionPenalty(item), item.Category.c_str(), item.Module.c_str(),
+                item.Target.c_str(), item.Observed.c_str(), item.Occurrences,
+                static_cast<long long>(item.FirstSeen), static_cast<long long>(item.LastSeen));
+        }
 
         const bool writeSucceeded = ferror(f) == 0;
         return fclose(f) == 0 && writeSucceeded;
@@ -444,6 +563,171 @@ public:
             return ExportJSON(path);
         }
         return ExportToFile(path);
+    }
+};
+
+// Side-by-side comparison of two process scans using the same detection set.
+class ComparisonReport {
+public:
+    ScanReport Left;
+    ScanReport Right;
+
+    void Print() const {
+        PrintSection("EVASION COMPARISON");
+        char buffer[512];
+        PrintTarget("A", Left, buffer, sizeof(buffer));
+        PrintTarget("B", Right, buffer, sizeof(buffer));
+        if (Left.EvasionScore() >= 0 && Right.EvasionScore() >= 0) {
+            const int delta = Right.EvasionScore() - Left.EvasionScore();
+            snprintf(buffer, sizeof(buffer),
+                "Delta B - A: %+d points | meilleur score: %s", delta,
+                delta > 0 ? "B" : delta < 0 ? "A" : "egalite");
+            PrintInfo(buffer);
+        } else {
+            PrintInfo("Delta: indisponible");
+        }
+
+        const auto left = Index(Left), right = Index(Right);
+        PrintItems("Detections communes", Intersection(left, right));
+        PrintItems("Propres a A", Difference(left, right));
+        PrintItems("Propres a B", Difference(right, left));
+    }
+
+    bool Export(const std::string& path) const {
+        return path.size() >= 5 && path.compare(path.size() - 5, 5, ".json") == 0
+            ? ExportJSON(path) : ExportText(path);
+    }
+
+private:
+    using ItemMap = std::map<std::string, ScanReport::SummaryItem>;
+
+    static std::string Key(const ScanReport::SummaryItem& item) {
+        return item.Category + "\n" + item.Module + "\n" + item.Observed;
+    }
+
+    static ItemMap Index(const ScanReport& report) {
+        ItemMap items;
+        for (const auto& item : report.Summary()) items.emplace(Key(item), item);
+        return items;
+    }
+
+    static std::vector<ScanReport::SummaryItem> Intersection(
+            const ItemMap& first, const ItemMap& second) {
+        std::vector<ScanReport::SummaryItem> result;
+        for (const auto& entry : first) {
+            if (second.count(entry.first)) result.push_back(entry.second);
+        }
+        return result;
+    }
+
+    static std::vector<ScanReport::SummaryItem> Difference(
+            const ItemMap& first, const ItemMap& second) {
+        std::vector<ScanReport::SummaryItem> result;
+        for (const auto& entry : first) {
+            if (!second.count(entry.first)) result.push_back(entry.second);
+        }
+        return result;
+    }
+
+    static void PrintTarget(const char* label, const ScanReport& report,
+                            char* buffer, size_t size) {
+        if (report.EvasionScore() < 0) {
+            snprintf(buffer, size, "%s: %s (PID %lu) | Evasion score indisponible",
+                label, report.TargetProcess.c_str(), report.TargetPID);
+        } else {
+            snprintf(buffer, size, "%s: %s (PID %lu) | Evasion score %d%% | %d alertes",
+                label, report.TargetProcess.c_str(), report.TargetPID,
+                report.EvasionScore(), report.TotalDetections());
+        }
+        PrintInfo(buffer);
+    }
+
+    static void PrintItems(const char* title,
+                           const std::vector<ScanReport::SummaryItem>& items) {
+        char buffer[512];
+        snprintf(buffer, sizeof(buffer), "%s: %zu", title, items.size());
+        PrintSubSection(buffer);
+        for (const auto& item : items) {
+            snprintf(buffer, sizeof(buffer), "[-%d] [%s] %s | %s",
+                ScanReport::EvasionPenalty(item), item.Category.c_str(),
+                item.Module.c_str(), item.Observed.c_str());
+            PrintWarn(buffer);
+        }
+    }
+
+    static void WriteScore(std::ostream& output, const ScanReport& report) {
+        if (report.EvasionScore() < 0) output << "null";
+        else output << report.EvasionScore();
+    }
+
+    static void WriteItemsJSON(std::ostream& output,
+                               const std::vector<ScanReport::SummaryItem>& items) {
+        output << "[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& item = items[i];
+            output << (i ? "," : "")
+                << "{\"category\":\"" << ScanReport::EscapeJSON(item.Category)
+                << "\",\"module\":\"" << ScanReport::EscapeJSON(item.Module)
+                << "\",\"observed\":\"" << ScanReport::EscapeJSON(item.Observed)
+                << "\",\"evasion_penalty\":" << ScanReport::EvasionPenalty(item) << "}";
+        }
+        output << "]";
+    }
+
+    bool ExportJSON(const std::string& path) const {
+        std::ofstream output(path, std::ios::binary);
+        if (!output) return false;
+        const auto left = Index(Left), right = Index(Right);
+        output << "{\n  \"mode\": \"compare\",\n"
+            << "  \"left\": {\"target\":\"" << ScanReport::EscapeJSON(Left.TargetProcess)
+            << "\",\"pid\":" << Left.TargetPID << ",\"evasion_score_percent\":";
+        WriteScore(output, Left);
+        output << "},\n  \"right\": {\"target\":\""
+            << ScanReport::EscapeJSON(Right.TargetProcess) << "\",\"pid\":"
+            << Right.TargetPID << ",\"evasion_score_percent\":";
+        WriteScore(output, Right);
+        output << "},\n  \"evasion_score_delta\":";
+        if (Left.EvasionScore() < 0 || Right.EvasionScore() < 0) output << "null";
+        else output << Right.EvasionScore() - Left.EvasionScore();
+        output << ",\n  \"shared_detections\":";
+        WriteItemsJSON(output, Intersection(left, right));
+        output << ",\n  \"left_only_detections\":";
+        WriteItemsJSON(output, Difference(left, right));
+        output << ",\n  \"right_only_detections\":";
+        WriteItemsJSON(output, Difference(right, left));
+        output << "\n}\n";
+        output.close();
+        return !output.fail();
+    }
+
+    bool ExportText(const std::string& path) const {
+        std::ofstream output(path);
+        if (!output) return false;
+        output << "EDR Simulator Comparison Report\n"
+            << "A: " << Left.TargetProcess << " (PID " << Left.TargetPID << ") | ";
+        if (Left.EvasionScore() < 0) output << "indisponible";
+        else output << Left.EvasionScore() << "%";
+        output << "\nB: " << Right.TargetProcess << " (PID " << Right.TargetPID << ") | ";
+        if (Right.EvasionScore() < 0) output << "indisponible";
+        else output << Right.EvasionScore() << "%";
+        output << "\nDelta B - A: ";
+        if (Left.EvasionScore() < 0 || Right.EvasionScore() < 0) output << "indisponible";
+        else output << Right.EvasionScore() - Left.EvasionScore() << " points";
+        const auto left = Index(Left), right = Index(Right);
+        WriteItemsText(output, "Detections communes", Intersection(left, right));
+        WriteItemsText(output, "Propres a A", Difference(left, right));
+        WriteItemsText(output, "Propres a B", Difference(right, left));
+        output.close();
+        return !output.fail();
+    }
+
+    static void WriteItemsText(std::ostream& output, const char* title,
+                               const std::vector<ScanReport::SummaryItem>& items) {
+        output << "\n\n" << title << ": " << items.size() << "\n";
+        for (const auto& item : items) {
+            output << "  [-" << ScanReport::EvasionPenalty(item) << "] ["
+                << item.Category << "] " << item.Module << " | " << item.Observed << "\n";
+        }
     }
 };
 
@@ -479,6 +763,18 @@ public:
                 report.TotalDetections(), report.TotalChecks());
             PrintInfo(buf);
         }
+    }
+
+    ScanReport ConsolidatedReport() const {
+        if (Reports.empty()) return {};
+        ScanReport consolidated = Reports.back();
+        consolidated.ModuleResults.clear();
+        consolidated.ScanStart = Reports.front().ScanStart;
+        for (const auto& report : Reports) {
+            consolidated.ModuleResults.insert(consolidated.ModuleResults.end(),
+                report.ModuleResults.begin(), report.ModuleResults.end());
+        }
+        return consolidated;
     }
 };
 

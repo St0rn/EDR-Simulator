@@ -26,6 +26,34 @@ public:
 private:
     using EventHandle = std::unique_ptr<void, decltype(&EvtClose)>;
 
+    static std::string EventField(EVT_HANDLE record, const wchar_t* name) {
+        DWORD required = 0, count = 0;
+        EvtRender(nullptr, record, EvtRenderEventXml, 0, nullptr, &required, &count);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || required < sizeof(wchar_t)) return {};
+        std::vector<wchar_t> xml((required + sizeof(wchar_t) - 1) / sizeof(wchar_t));
+        if (!EvtRender(nullptr, record, EvtRenderEventXml, required, xml.data(),
+                &required, &count)) return {};
+        const std::wstring text(xml.data());
+        std::wstring marker = L"Name='" + std::wstring(name) + L"'>";
+        auto start = text.find(marker);
+        if (start == std::wstring::npos) {
+            marker = L"Name=\"" + std::wstring(name) + L"\">";
+            start = text.find(marker);
+        }
+        if (start == std::wstring::npos) return {};
+        start += marker.size();
+        const auto end = text.find(L"</Data>", start);
+        if (end == std::wstring::npos) return {};
+        const std::wstring value = text.substr(start, end - start);
+        const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+            static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+        if (size <= 0) return {};
+        std::string converted(static_cast<size_t>(size), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+            converted.data(), size, nullptr, nullptr);
+        return converted;
+    }
+
     static void QueryEvents(HANDLE process, DWORD pid, ModuleResult& result) {
         FILETIME created = {}, exited = {}, kernel = {}, user = {};
         if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) {
@@ -38,8 +66,9 @@ private:
         const auto pidText = std::to_wstring(pid);
         const auto filter =
             L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000]] and "
-            L"((System[EventID=8 or EventID=10] and "
+            L"((System[EventID=7 or EventID=8 or EventID=10] and "
             L"EventData[Data[@Name='TargetProcessId']='" + pidText + L"']) or "
+            L"(System[EventID=7] and EventData[Data[@Name='ProcessId']='" + pidText + L"']) or "
             L"(System[EventID=25] and EventData[Data[@Name='ProcessId']='" + pidText + L"']))]";
 
         const EventHandle query(EvtQuery(nullptr, L"Microsoft-Windows-Sysmon/Operational",
@@ -113,9 +142,16 @@ private:
         ++result.ChecksRun;
         if (time.FileTimeVal < creationTime) return;
 
-        const auto detail = "Sysmon event " + std::to_string(id.UInt16Val) +
+        auto detail = "Sysmon event " + std::to_string(id.UInt16Val) +
             ", record " + std::to_string(recordId.UInt64Val);
         switch (id.UInt16Val) {
+            case 7:
+                if (const auto image = EventField(record, L"ImageLoaded"); !image.empty()) {
+                    detail += ", image " + image;
+                }
+                result.Alerts.emplace_back(Severity::INFO, DetectionCategory::MODULE_LOAD_EVENT,
+                    "Sysmon a rapproche une image chargee du processus cible", detail);
+                break;
             case 8:
                 result.Alerts.emplace_back(Severity::MEDIUM, DetectionCategory::THREAD_INJECTION,
                     "Sysmon recorded thread creation in the target process", detail);

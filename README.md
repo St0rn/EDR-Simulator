@@ -2,7 +2,7 @@
 
 Crédit **St0rn**
 
-Inspection locale de processus Windows, rapports texte et JSON et lecture facultative du journal Sysmon.
+Analyse statique et dynamique d’exécutables, inspection locale de processus Windows, rapports texte et JSON et lecture facultative du journal Sysmon.
 
 ## Démarrer
 
@@ -13,11 +13,18 @@ build.bat
 bin\edr_sim.exe -h
 ```
 
-Le mode démonstration crée une instance de test du simulateur, la scanne par PID et l’arrête à la fin.
+`--scan` lit le fichier, lance l’exécutable, inspecte son processus puis le termine s’il est encore actif. Utilise uniquement des fichiers que tu acceptes d’exécuter. Le fichier n’est pas modifié.
 
 ```cmd
-bin\edr_sim.exe --scan -m memory -o demo.json
+bin\edr_sim.exe --scan "C:\tests\exemple.exe" -o rapport.json
+bin\edr_sim.exe --compare 1234 5678 -m all,sysmon -o comparaison.json
 ```
+
+Des règles locales facultatives se chargent avec `--rules regles.txt` (`sha256:<empreinte> libellé` ou `hex:<octets> libellé`).
+
+Le bilan fournit un **Evasion score** de `0 %` (très détectable par les contrôles activés) à `100 %` (aucun signal exploitable observé), avec une pénalité par détection dédupliquée. Ce score mesure uniquement la couverture du simulateur et ne garantit pas l’indétectabilité face à un EDR réel.
+
+`--compare <nom-ou-PID-A> <nom-ou-PID-B>` inspecte deux processus actifs avec les mêmes modules. Le bilan indique le delta d’Evasion score, les détections communes et celles propres à chaque cible. `-o` produit un rapport comparatif TXT ou JSON.
 
 `INSTALLER.bat` vérifie les outils et lance la compilation. `DIAGNOSTIC-SDK.md` décrit la vérification des en-têtes du SDK.
 
@@ -25,4 +32,4 @@ bin\edr_sim.exe --scan -m memory -o demo.json
 
 Le [guide des commandes et des détections](COMMANDES-ET-DETECTIONS.md) contient les modules, les codes d’alerte et les exemples d’utilisation. Le module `sysmon` utilise les événements déjà collectés sur la machine.
 
-Le test `tests\smoke-test.ps1` couvre l’aide, le scan d’un processus Windows standard et les rapports.
+Le test `tests\smoke-test.ps1` couvre l’aide, un fichier bénin, une règle locale, un PE tronqué, un chemin inaccessible, la déduplication, le PID et les rapports.

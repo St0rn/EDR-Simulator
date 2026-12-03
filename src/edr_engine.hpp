@@ -51,6 +51,7 @@ struct EngineConfig {
     bool ExportReport;
     std::string ReportPath;
     bool Verbose;
+    std::string RulesPath;
 
     EngineConfig() :
         EnableMemoryScanner(true),
@@ -199,8 +200,12 @@ public:
 
         m_running = false;
         m_telemetry.PrintTrend();
+        if (!m_telemetry.Reports.empty()) {
+            PrintColored(Color::White, "\n  [*] Bilan consolide de la session\n");
+            m_telemetry.ConsolidatedReport().Print(m_config.Verbose);
+        }
         if (m_config.ExportReport && !m_telemetry.Reports.empty() &&
-            !ExportReport(m_telemetry.Reports.back())) {
+            !ExportReport(m_telemetry.ConsolidatedReport())) {
             return 2;
         }
         return exitCode;

@@ -141,9 +141,7 @@ inline SignatureResult CheckSignatureCatalog(const std::wstring& path, HANDLE fi
     WINTRUST_DATA trust = {};
     trust.dwUnionChoice = WTD_CHOICE_CATALOG;
     trust.pCatalog = &memberInfo;
-    const auto result = VerifyAuthenticode(trust);
-    return result.Verdict == SignatureVerdict::Unsigned
-        ? SignatureResult{SignatureVerdict::Unavailable, result.Error} : result;
+    return VerifyAuthenticode(trust);
 }
 
 inline SignatureResult CheckModuleSignature(const std::wstring& path) {

@@ -72,7 +72,7 @@ if not exist "bin" exit /b 1
 
 echo [EDR] Compilation MSVC x64...
 echo [EDR] Compilateur : "%MSVC_CL%"
-"%MSVC_CL%" /nologo /EHsc /std:c++17 /utf-8 /O2 /W3 /DWIN32_LEAN_AND_MEAN /I"src" "src\main.cpp" /Fe"bin\edr_sim.exe" /Fo"bin\main.obj" /link /MACHINE:X64 psapi.lib dbghelp.lib advapi32.lib shell32.lib
+"%MSVC_CL%" /nologo /EHsc /std:c++17 /utf-8 /O2 /W3 /DWIN32_LEAN_AND_MEAN /I"src" "src\main.cpp" /Fe"bin\edr_sim.exe" /Fo"bin\main.obj" /link /MACHINE:X64 psapi.lib dbghelp.lib advapi32.lib shell32.lib bcrypt.lib wintrust.lib crypt32.lib
 if errorlevel 1 exit /b 1
 if not exist "bin\edr_sim.exe" exit /b 1
 echo [OK] bin\edr_sim.exe

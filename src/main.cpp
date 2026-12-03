@@ -14,10 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <signal.h>
 
-#include "demo_process.hpp"
 #include "edr_engine.hpp"
+#include "file_scanner.hpp"
 
 // Global engine pointer for signal handling
 static EDR::Engine* g_pEngine = nullptr;
@@ -35,7 +36,8 @@ void PrintUsage(const char* programName) {
     EDR::PrintBanner();
     EDR::PrintColored(EDR::Color::White, "  UTILISATION\n");
     printf("    \"%s\" <nom|PID> [options]\n", programName);
-    printf("    \"%s\" --scan [options]\n\n", programName);
+    printf("    \"%s\" --scan <executable> [options]\n\n", programName);
+    printf("    \"%s\" --compare <nom|PID-A> <nom|PID-B> [options]\n\n", programName);
 
     struct HelpOption {
         const char* Syntax;
@@ -43,7 +45,9 @@ void PrintUsage(const char* programName) {
     };
     constexpr HelpOption options[] = {
         {"-h, --help", "Afficher cette aide"},
-        {"--scan", "Lancer et analyser la cible de démonstration intégrée"},
+        {"--scan <executable>", "Analyser le fichier puis l’exécuter et inspecter son processus"},
+        {"--compare <A> <B>", "Comparer deux processus actifs avec les mêmes contrôles"},
+        {"--rules <fichier>", "Charger des règles locales sha256: ou hex:"},
         {"-c, --continuous", "Répéter le scan"},
         {"-i, --interval <ms>", "Pause entre les scans, 5000 ms par défaut"},
         {"-n, --max-scans <n>", "Nombre maximal de scans, 0 sans limite"},
@@ -65,7 +69,8 @@ void PrintUsage(const char* programName) {
            "    sysmon  Lecture du journal Sysmon existant, sur demande\n");
 
     EDR::PrintColored(EDR::Color::White, "\n  EXEMPLES\n");
-    printf("    bin\\edr_sim.exe --scan -m memory -o demo.json\n"
+    printf("    bin\\edr_sim.exe --scan C:\\tests\\exemple.exe -o rapport.json\n"
+           "    bin\\edr_sim.exe --compare 1234 5678 -o comparaison.json\n"
            "    bin\\edr_sim.exe notepad.exe -m memory -o scan.json\n"
            "    bin\\edr_sim.exe notepad.exe -c -i 3000 -n 5 -o suivi.txt\n"
            "    bin\\edr_sim.exe notepad.exe -m all,sysmon -v -o audit.json\n");
@@ -82,11 +87,40 @@ static bool ParseInteger(const char* text, int& value) {
     return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
-int main(int argc, char* argv[]) {
-    if (argc == 3 && std::strcmp(argv[1], "--demo-worker") == 0) {
-        return EDR::DemoProcess::RunWorker(argv[2]);
+static bool ResolveProcessTarget(const std::string& target, DWORD& targetPid,
+                                 std::string& processName) {
+    bool isPid = !target.empty();
+    for (char c : target) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) { isPid = false; break; }
     }
+    if (isPid) {
+        errno = 0;
+        const auto parsedPid = std::strtoul(target.c_str(), nullptr, 10);
+        if (errno == ERANGE || parsedPid == 0 || parsedPid > MAXDWORD) return false;
+        targetPid = static_cast<DWORD>(parsedPid);
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W process = {};
+            process.dwSize = sizeof(process);
+            if (Process32FirstW(snapshot, &process)) {
+                do {
+                    if (process.th32ProcessID == targetPid) {
+                        processName = EDR::ProcessNameToAnsi(process.szExeFile);
+                        break;
+                    }
+                } while (Process32NextW(snapshot, &process));
+            }
+            CloseHandle(snapshot);
+        }
+        if (processName.empty()) processName = target;
+        return true;
+    }
+    processName = target;
+    targetPid = EDR::FindProcessByName(target);
+    return targetPid != 0;
+}
 
+int main(int argc, char* argv[]) {
     // Enable UTF-8 output
     SetConsoleOutputCP(CP_UTF8);
 
@@ -99,7 +133,9 @@ int main(int argc, char* argv[]) {
     std::string target;
     EDR::EngineConfig config;
     bool showHelp = false;
-    bool demoMode = false;
+    bool fileMode = false;
+    bool compareMode = false;
+    std::string compareLeft, compareRight;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -107,7 +143,26 @@ int main(int argc, char* argv[]) {
         if (arg == "-h" || arg == "--help") {
             showHelp = true;
         } else if (arg == "--scan") {
-            demoMode = true;
+            if (i + 1 == argc || argv[i + 1][0] == '-') {
+                EDR::PrintAlert("Indique le chemin de l’exécutable après --scan.");
+                return 1;
+            }
+            fileMode = true;
+            target = argv[++i];
+        } else if (arg == "--compare") {
+            if (i + 2 >= argc || argv[i + 1][0] == '-' || argv[i + 2][0] == '-') {
+                EDR::PrintAlert("Indique deux noms ou PID après --compare.");
+                return 1;
+            }
+            compareMode = true;
+            compareLeft = argv[++i];
+            compareRight = argv[++i];
+        } else if (arg == "--rules") {
+            if (i + 1 == argc || argv[i + 1][0] == '\0') {
+                EDR::PrintAlert("Indique le fichier de règles locales après --rules.");
+                return 1;
+            }
+            config.RulesPath = argv[++i];
         } else if (arg == "-c" || arg == "--continuous") {
             config.ContinuousMode = true;
         } else if (arg == "-i" || arg == "--interval") {
@@ -152,76 +207,122 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (demoMode && !target.empty()) {
-        EDR::PrintAlert("Le mode --scan cible le processus de démonstration intégré.");
+    if (fileMode && config.ContinuousMode) {
+        EDR::PrintAlert("--scan exécute un scan unique; --continuous cible un PID ou un nom actif.");
         return 1;
     }
-    if (!demoMode && target.empty()) {
+    if (compareMode && (fileMode || config.ContinuousMode || !target.empty())) {
+        EDR::PrintAlert("--compare est incompatible avec --scan, --continuous et une cible positionnelle.");
+        return 1;
+    }
+    if (!fileMode && !compareMode && target.empty()) {
         EDR::PrintColored(EDR::Color::Red, "\n  [ERROR] No target specified\n\n");
         return 1;
     }
 
     EDR::PrintBanner();
 
+    if (compareMode) {
+        DWORD leftPid = 0, rightPid = 0;
+        std::string leftName, rightName;
+        if (!ResolveProcessTarget(compareLeft, leftPid, leftName) ||
+            !ResolveProcessTarget(compareRight, rightPid, rightName)) {
+            EDR::PrintAlert("Une des deux cibles de comparaison est introuvable ou invalide.");
+            return 1;
+        }
+        EDR::Engine engine(config);
+        EDR::ComparisonReport comparison;
+        comparison.Left = engine.RunScan(leftPid, leftName);
+        comparison.Right = engine.RunScan(rightPid, rightName);
+        comparison.Left.Print(config.Verbose);
+        comparison.Right.Print(config.Verbose);
+        comparison.Print();
+        int exitCode = comparison.Left.Status == EDR::ScanStatus::Completed &&
+            comparison.Right.Status == EDR::ScanStatus::Completed ? 0 : 1;
+        if (config.ExportReport) {
+            if (!comparison.Export(config.ReportPath)) {
+                EDR::PrintAlert("Impossible d’écrire le rapport de comparaison.");
+                exitCode = 2;
+            } else {
+                EDR::PrintOK(("Rapport de comparaison exporté: " + config.ReportPath).c_str());
+            }
+        }
+        return exitCode;
+    }
+
     // Resolve target to PID
     DWORD targetPid = 0;
     std::string processName;
 
-    EDR::DemoProcess demo;
-    if (demoMode) {
-        const DWORD error = demo.Start();
-        if (error != ERROR_SUCCESS) {
-            EDR::PrintColored(EDR::Color::Red,
-                "\n  [ERREUR] Échec du démarrage de la démonstration (Win32 %lu)\n\n",
-                error);
-            return 1;
+    PROCESS_INFORMATION launched = {};
+    EDR::ModuleResult staticResult;
+    if (fileMode) {
+        char absolutePath[32768] = {};
+        const DWORD absoluteLength = GetFullPathNameA(target.c_str(),
+            static_cast<DWORD>(sizeof(absolutePath)), absolutePath, nullptr);
+        if (absoluteLength > 0 && absoluteLength < sizeof(absolutePath)) target = absolutePath;
+        DWORD fileError = ERROR_SUCCESS;
+        EDR::FileScanner scanner;
+        staticResult = scanner.Scan(target, config.RulesPath, fileError);
+        if (staticResult.ChecksRun == 0) {
+            EDR::ScanReport unavailable;
+            unavailable.TargetProcess = target;
+            unavailable.ScanStart = unavailable.ScanEnd = time(nullptr);
+            unavailable.ScanNumber = 1;
+            unavailable.Status = EDR::ScanStatus::NoChecks;
+            unavailable.Win32Error = fileError;
+            unavailable.ModuleResults.push_back(staticResult);
+            unavailable.Print(config.Verbose);
+            int code = 1;
+            if (config.ExportReport) {
+                EDR::Engine exporter(config);
+                if (!exporter.ExportReport(unavailable)) code = 2;
+            }
+            return code;
         }
-        targetPid = demo.Id();
-        processName = "EDR Simulator (demo)";
+
+        STARTUPINFOA startup = {};
+        startup.cb = sizeof(startup);
+        const std::string commandText = "\"" + target + "\"";
+        std::vector<char> command(commandText.begin(), commandText.end());
+        command.push_back('\0');
+        const auto separator = target.find_last_of("\\/");
+        const std::string workingDirectory = separator == std::string::npos ?
+            std::string() : target.substr(0, separator);
+        if (!CreateProcessA(target.c_str(), command.data(), nullptr, nullptr, FALSE,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
+                workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
+                &startup, &launched)) {
+            const DWORD error = GetLastError();
+            staticResult.Diagnostics.push_back("Execution dynamique impossible (Win32 " +
+                std::to_string(error) + ").");
+            EDR::ScanReport unavailable;
+            unavailable.TargetProcess = target;
+            unavailable.ScanStart = unavailable.ScanEnd = time(nullptr);
+            unavailable.ScanNumber = 1;
+            unavailable.Status = EDR::ScanStatus::OpenFailed;
+            unavailable.Win32Error = error;
+            unavailable.ModuleResults.push_back(staticResult);
+            unavailable.Print(config.Verbose);
+            int code = 1;
+            if (config.ExportReport) {
+                EDR::Engine exporter(config);
+                if (!exporter.ExportReport(unavailable)) code = 2;
+            }
+            return code;
+        }
+        targetPid = launched.dwProcessId;
+        processName = target;
+        ResumeThread(launched.hThread);
+        Sleep(50);
     } else {
-        // Check if target is a PID (all digits)
-        bool isPid = true;
-        for (char c : target) {
-            if (!std::isdigit(static_cast<unsigned char>(c))) { isPid = false; break; }
-        }
-
-        if (isPid) {
-            errno = 0;
-            const auto parsedPid = std::strtoul(target.c_str(), nullptr, 10);
-            if (errno == ERANGE || parsedPid == 0 || parsedPid > MAXDWORD) {
-                EDR::PrintAlert("Invalid PID");
-                return 1;
-            }
-            targetPid = static_cast<DWORD>(parsedPid);
-            // Get process name from PID
-            HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (hSnap != INVALID_HANDLE_VALUE) {
-                PROCESSENTRY32W pe = {};
-                pe.dwSize = sizeof(pe);
-                if (Process32FirstW(hSnap, &pe)) {
-                    do {
-                        if (pe.th32ProcessID == targetPid) {
-                            processName = EDR::ProcessNameToAnsi(pe.szExeFile);
-                            break;
-                        }
-                    } while (Process32NextW(hSnap, &pe));
-                }
-                CloseHandle(hSnap);
-            }
-            if (processName.empty()) processName = target;
-        } else {
-            processName = target;
-            targetPid = EDR::FindProcessByName(target);
-        }
-
-        if (targetPid == 0) {
+        if (!ResolveProcessTarget(target, targetPid, processName)) {
             EDR::PrintColored(EDR::Color::Red,
                 "\n  [ERROR] Process '%s' not found\n", target.c_str());
             EDR::PrintColored(EDR::Color::Yellow,
                 "  [TIP] Make sure the process is running before scanning\n");
             EDR::PrintColored(EDR::Color::Yellow,
                 "  [TIP] You can use either process name or PID\n\n");
-            EDR::PrintInfo("Utilise --scan pour démarrer la cible de démonstration intégrée.");
             return 1;
         }
     }
@@ -268,12 +369,30 @@ int main(int argc, char* argv[]) {
         exitCode = engine.RunContinuous(targetPid, processName);
     } else {
         auto report = engine.RunScan(targetPid, processName);
+        if (fileMode) {
+            if (report.Status == EDR::ScanStatus::TargetExited) {
+                staticResult.Diagnostics.push_back(
+                    "Le processus s’est termine avant les controles dynamiques.");
+                report.Status = EDR::ScanStatus::Completed;
+                report.Win32Error = ERROR_SUCCESS;
+            }
+            report.ModuleResults.insert(report.ModuleResults.begin(), staticResult);
+        }
         report.Print(config.Verbose);
 
         exitCode = report.Status == EDR::ScanStatus::Completed ? 0 : 1;
         if (config.ExportReport && !engine.ExportReport(report)) {
             exitCode = 2;
         }
+    }
+
+    if (launched.hProcess) {
+        if (WaitForSingleObject(launched.hProcess, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(launched.hProcess, 0);
+            WaitForSingleObject(launched.hProcess, 2000);
+        }
+        CloseHandle(launched.hThread);
+        CloseHandle(launched.hProcess);
     }
 
     g_pEngine = nullptr;
