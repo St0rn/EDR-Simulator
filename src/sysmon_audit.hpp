@@ -1,0 +1,138 @@
+#pragma once
+
+#include <windows.h>
+#include <winevt.h>
+#include <chrono>
+#include <memory>
+#include <string>
+#include <vector>
+#include "telemetry.hpp"
+
+#pragma comment(lib, "wevtapi.lib")
+
+namespace EDR {
+
+class SysmonAudit {
+public:
+    ModuleResult Check(HANDLE process, DWORD pid) const {
+        ModuleResult result("Sysmon Audit");
+        const auto start = std::chrono::steady_clock::now();
+        QueryEvents(process, pid, result);
+        result.ScanTimeMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        return result;
+    }
+
+private:
+    using EventHandle = std::unique_ptr<void, decltype(&EvtClose)>;
+
+    static void QueryEvents(HANDLE process, DWORD pid, ModuleResult& result) {
+        FILETIME created = {}, exited = {}, kernel = {}, user = {};
+        if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+            result.Diagnostics.push_back("Process creation time unavailable (Win32 " +
+                std::to_string(GetLastError()) + ").");
+            return;
+        }
+        const ULONGLONG creationTime =
+            (static_cast<ULONGLONG>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        const auto pidText = std::to_wstring(pid);
+        const auto filter =
+            L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000]] and "
+            L"((System[EventID=8 or EventID=10] and "
+            L"EventData[Data[@Name='TargetProcessId']='" + pidText + L"']) or "
+            L"(System[EventID=25] and EventData[Data[@Name='ProcessId']='" + pidText + L"']))]";
+
+        const EventHandle query(EvtQuery(nullptr, L"Microsoft-Windows-Sysmon/Operational",
+            filter.c_str(), EvtQueryChannelPath | EvtQueryReverseDirection), &EvtClose);
+        if (!query) {
+            result.Diagnostics.push_back("Sysmon log unavailable (Win32 " +
+                std::to_string(GetLastError()) + ").");
+            return;
+        }
+
+        const EventHandle context(EvtCreateRenderContext(0, nullptr, EvtRenderContextSystem),
+            &EvtClose);
+        if (!context) {
+            result.Diagnostics.push_back("Cannot read Sysmon event properties (Win32 " +
+                std::to_string(GetLastError()) + ").");
+            return;
+        }
+
+        constexpr unsigned eventLimit = 128;
+        bool readSucceeded = false;
+        for (unsigned index = 0; index < eventLimit; ++index) {
+            EVT_HANDLE record = nullptr;
+            DWORD returned = 0;
+            if (!EvtNext(query.get(), 1, &record, 1000, 0, &returned)) {
+                const DWORD error = GetLastError();
+                if (error == ERROR_NO_MORE_ITEMS) {
+                    if (!readSucceeded) ++result.ChecksRun;
+                } else {
+                    result.Diagnostics.push_back("Sysmon reading interrupted (Win32 " +
+                        std::to_string(error) + ").");
+                }
+                return;
+            }
+            const EventHandle event(record, &EvtClose);
+            if (!event || returned != 1) {
+                result.Diagnostics.push_back("Sysmon returned an incomplete record.");
+                return;
+            }
+            readSucceeded = true;
+            RecordObservation(context.get(), event.get(), creationTime, result);
+        }
+        result.Diagnostics.push_back("Sysmon report limited to the newest 128 matching records.");
+    }
+
+    static void RecordObservation(EVT_HANDLE context, EVT_HANDLE record,
+                                  ULONGLONG creationTime, ModuleResult& result) {
+        DWORD required = 0, count = 0;
+        const BOOL rendered = EvtRender(context, record, EvtRenderEventValues,
+            0, nullptr, &required, &count);
+        if (rendered || GetLastError() != ERROR_INSUFFICIENT_BUFFER || required == 0) {
+            result.Diagnostics.push_back("Sysmon record metadata unavailable.");
+            return;
+        }
+        std::vector<EVT_VARIANT> values((required + sizeof(EVT_VARIANT) - 1) /
+            sizeof(EVT_VARIANT));
+        if (!EvtRender(context, record, EvtRenderEventValues, required,
+            values.data(), &required, &count) || count <= EvtSystemEventRecordId) {
+            result.Diagnostics.push_back("Sysmon record metadata could not be decoded.");
+            return;
+        }
+
+        const auto& id = values[EvtSystemEventID];
+        const auto& time = values[EvtSystemTimeCreated];
+        const auto& recordId = values[EvtSystemEventRecordId];
+        if (id.Type != EvtVarTypeUInt16 || time.Type != EvtVarTypeFileTime ||
+            recordId.Type != EvtVarTypeUInt64) {
+            result.Diagnostics.push_back("Sysmon record metadata has unexpected types.");
+            return;
+        }
+
+        ++result.ChecksRun;
+        if (time.FileTimeVal < creationTime) return;
+
+        const auto detail = "Sysmon event " + std::to_string(id.UInt16Val) +
+            ", record " + std::to_string(recordId.UInt64Val);
+        switch (id.UInt16Val) {
+            case 8:
+                result.Alerts.emplace_back(Severity::MEDIUM, DetectionCategory::THREAD_INJECTION,
+                    "Sysmon recorded thread creation in the target process", detail);
+                break;
+            case 10:
+                result.Alerts.emplace_back(Severity::INFO, DetectionCategory::PROCESS_ACCESS_EVENT,
+                    "Sysmon recorded access to the target process", detail);
+                break;
+            case 25:
+                result.Alerts.emplace_back(Severity::HIGH, DetectionCategory::PROCESS_TAMPERING,
+                    "Sysmon reported a process image modification", detail);
+                break;
+            default:
+                return;
+        }
+        ++result.DetectionsFound;
+    }
+};
+
+} // namespace EDR
