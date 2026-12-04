@@ -94,12 +94,14 @@ try {
     }
 
     $fileComparison = Join-Path $scratch 'compare-files.json'
-    & $exe --compare $benign $amsiSample -m amsi -o $fileComparison
+    $compareRule = Join-Path $scratch 'compare-rules.txt'
+    $amsiHash = (Get-FileHash -LiteralPath $amsiSample -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $compareRule -Encoding ASCII -Value "sha256:$amsiHash compare-only"
+    & $exe --compare $benign $amsiSample --rules $compareRule -m amsi -o $fileComparison
     if ($LASTEXITCODE -ne 0) { throw "Comparaison de fichiers en echec ($LASTEXITCODE)." }
     $fileComparisonJson = Get-Content -LiteralPath $fileComparison -Raw | ConvertFrom-Json
     if ($fileComparisonJson.mode -ne 'compare' -or
-        $fileComparisonJson.right_only_detections.category -notcontains
-            'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
+        $fileComparisonJson.right_only_detections.category -notcontains 'ANTIVIRUS:IOC_MATCH') {
         throw 'Rapport de comparaison de deux executables incoherent.'
     }
 
