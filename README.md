@@ -302,23 +302,21 @@ Ces couleurs expliquent le barème ; le rapport conserve le champ historique `se
 |---|---|---|---|---:|
 | 🟠 | `memory` | `MEMORY:RWX_PAGE` | Page RWX / Read-write-execute page | `-35` |
 | 🟠 | `memory` | `MEMORY:UNBACKED_EXEC` | Mémoire privée exécutable sans fichier / Unbacked executable private memory | `-35` |
-| 🔴 | `memory` | `MEMORY:SHELLCODE` | Signature de code en mémoire / In-memory code signature | `-50` |
-| 🟠 | `memory` | `SYSCALL:DIRECT` | Appel système en zone atypique / Syscall in an unusual region | `-35` |
+| 🔴 | `memory` | `MEMORY:SHELLCODE` | Prologue et accès PEB corrélés dans une région privée exécutable / Correlated prologue and PEB access in private executable memory | `-50` |
 | 🔴 | `ntdll` | `INTEGRITY:NTDLL_PATCH` | Écart du code ou `.text` / Code or `.text` mismatch | `-50` |
 | 🔴 | `etw` | `INTEGRITY:ETW_PATCH` | Routine ETW modifiée / Modified ETW routine | `-50` |
 | 🔴 | `amsi` | `INTEGRITY:AMSI_PATCH` | Code ou données AMSI modifiés / Modified AMSI code or data | `-50` |
-| 🟠 | `thread` | `THREAD:SUSPICIOUS` | Départ sans module associé / Start address without a mapped module | `-35` |
-| 🟡 | `thread` | `ANTIDEBUG:HWBP` | Indice de breakpoint matériel / Hardware-breakpoint indicator | `-20` |
+| 🟠 | `thread` | `THREAD:SUSPICIOUS` | Départ dans une région privée exécutable sans fichier / Start address in unbacked private executable memory | `-35` |
+| 🔵 | `thread` | `ANTIDEBUG:HWBP` | Breakpoint matériel observé, contexte uniquement / Observed hardware breakpoint, context only | `0` |
 | 🔴 | `module` | `MODULE:STOMPING` | Code de module modifié / Modified module code | `-50` |
-| 🟡 | `module` | `MODULE:UNSIGNED` | Module chargé non signé / Unsigned loaded module | `-20` |
+| 🟡 | `module` | `MODULE:UNSIGNED` | Module chargé non signé, signal faible / Unsigned loaded module, weak signal | `-5` |
 | 🟠 | `module` | `MODULE:SIGNATURE_UNTRUSTED` | Verdict Authenticode défavorable / Untrusted Authenticode verdict | `-35` |
 | 🟡 | `module` | `MODULE:FILE_MISSING` | Fichier du module absent / Missing module file | `-20` |
-| 🟠 | `syscall` | `SYSCALL:DIRECT` | Instruction syscall non standard / Non-standard syscall instruction | `-35` |
-| 🔴 | `syscall` | `SYSCALL:STUB` | Stub d’appel système reconnu / Recognized syscall stub | `-50` |
-| 🟡 | `behavior` | `BEHAVIOR:SUSPICIOUS` | Processus élevé ou enfant / Elevated process or child process | `-20` |
+| 🔴 | `syscall` | `SYSCALL:STUB` | Stub x64 canonique complet hors NTDLL/Win32u / Complete canonical x64 stub outside NTDLL/Win32u | `-50` |
+| 🔵 | `behavior` | `BEHAVIOR:SUSPICIOUS` | Processus élevé ou enfant, contexte uniquement / Elevated process or child process, context only | `0` |
 | 🔵/🟡 | `antidebug` | `ANTIDEBUG:PEB` | Indicateurs PEB ou `NtGlobalFlag` / PEB or `NtGlobalFlag` indicators | `0` / `-20` |
 | 🔵 | `antidebug` | `ANTIDEBUG:DEBUGGER_PRESENT` | Débogueur déclaré / Reported debugger | `0` |
-| 🔴 | `callstack` | `STACK:UNBACKED` | Pointeur hors module / Pointer outside known modules | `-50` |
+| 🟠 | `callstack` | `STACK:UNBACKED` | RIP dans une région privée exécutable sans fichier / RIP in unbacked private executable memory | `-35` |
 
 ETW surveille notamment `EtwEventWrite`, `EtwEventRegister`, `NtTraceEvent` et `NtTraceControl`. AMSI surveille `AmsiScanBuffer`, `AmsiOpenSession` et `AmsiScanString`. / ETW watches these routines; AMSI watches these scan and session entry points.
 
@@ -332,8 +330,8 @@ ETW surveille notamment `EtwEventWrite`, `EtwEventRegister`, `NtTraceEvent` et `
 | 🟡 | `ANTIVIRUS:PE_ANOMALY` | Signature absente, signal `LOW` / Missing signature, `LOW` signal | `-5` |
 | 🟡 | `ANTIVIRUS:EXTENSION_MISMATCH` | Extension et contenu incohérents / Extension-content mismatch | `-20` |
 | 🟠 | `ANTIVIRUS:SIGNATURE_UNTRUSTED` | Signature invalide/altérée/révoquée ou chaîne non approuvée / Invalid, tampered, revoked or untrusted signature | `-35` |
-| 🔴 | `ANTIVIRUS:AMSI_BYPASS_INDICATOR` | Marqueurs ou patch de contournement AMSI / AMSI bypass markers or patch | `-50` |
-| 🔵 | `ANTIVIRUS:SUSPICIOUS_API` | API mémoire, injection, résolution ou réseau / Memory, injection, resolution or network API | `0` |
+| 🔴 | `ANTIVIRUS:AMSI_BYPASS_INDICATOR` | Marqueurs CLR confirmés, ou patch associé aux imports de résolution/protection / Confirmed CLR markers, or patch correlated with resolution/protection imports | `-50` |
+| 🔵 | `ANTIVIRUS:SUSPICIOUS_API` | API sensible confirmée dans la table d’import / Sensitive API confirmed in the import table | `0` |
 | 🔵 | `ANTIVIRUS:SUSPICIOUS_DLL` | DLL de sécurité telle que `amsi.dll` / Security DLL such as `amsi.dll` | `0` |
 | 🔵 | `ANTIVIRUS:SUSPICIOUS_COMMAND` | Interpréteur ou proxy d’exécution / Interpreter or execution proxy | `0` |
 | 🔵 | `ANTIVIRUS:PERSISTENCE_INDICATOR` | Clé Run, tâche ou service / Run key, task or service | `0` |
@@ -342,7 +340,9 @@ ETW surveille notamment `EtwEventWrite`, `EtwEventRegister`, `NtTraceEvent` et `
 | 🟠 | `ANTIVIRUS:INJECTION_CAPABILITY` | Allocation + écriture + exécution distante / Remote allocation + write + execution | `-35` |
 | 🟠 | `ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY` | LSASS + création de minidump / LSASS + minidump creation | `-35` |
 
-Les chaînes ASCII et UTF-16 sont recherchées sans dépendre de la casse et exportées avec leur offset sous `STR-001` à `STR-006`. Une chaîne ou API seule reste contextuelle ; `CAP-001` et `CAP-002` pénalisent uniquement une combinaison cohérente. / ASCII and UTF-16 strings are searched case-insensitively and exported with file offsets under `STR-001` through `STR-006`. A lone string or API remains contextual; `CAP-001` and `CAP-002` only penalize coherent combinations.
+Les API/DLL importées et les autres marqueurs ASCII ou UTF-16 sont exportés avec leur provenance et leur offset sous `STR-001` à `STR-006`. Une observation seule reste contextuelle ; `CAP-001` et `CAP-002` pénalisent uniquement une combinaison cohérente. / Imported APIs/DLLs and other ASCII or UTF-16 markers are exported with provenance and file offsets under `STR-001` through `STR-006`. A lone observation remains contextual; `CAP-001` and `CAP-002` only penalize coherent combinations.
+
+Les noms d’API et de DLL sont validés dans la table d’import PE : leur simple présence comme texte ou comme règle embarquée ne suffit plus. Les signatures mémoire ne sont recherchées que dans les régions `MEM_PRIVATE` exécutables sans fichier associé. Les adresses de thread et RIP utilisent la provenance retournée par `VirtualQueryEx`, sans dépendre d’un instantané incomplet des modules. Les octets de relocalisation sont exclus de la comparaison de module-stomping. / API and DLL names are validated against the PE import table: plain text or embedded rule names are not sufficient. Memory signatures are only searched in executable, file-unbacked `MEM_PRIVATE` regions. Thread start addresses and RIPs use `VirtualQueryEx` provenance rather than an incomplete module snapshot. Relocation bytes are excluded from module-stomping comparisons.
 
 #### Authenticode : trois verdicts distincts / three distinct outcomes
 
@@ -401,8 +401,8 @@ score = max(0, 100 - sum(deduplicated penalties))
 | Points | Barème FR / EN |
 |---:|---|
 | `-100` | Correspondance IOC ou signature locale / IOC or local signature match |
-| `-50` | Shellcode, patch, stomping, injection, tampering, pile atypique, stub syscall ou AMSI bypass |
-| `-35` | Mémoire RWX/non rattachée, thread suspect, syscall direct, signature non fiable ou capacité corrélée |
+| `-50` | Shellcode corrélé, patch confirmé, stomping, injection, tampering, stub syscall ou AMSI bypass |
+| `-35` | Mémoire RWX/non rattachée, thread/RIP en mémoire privée exécutable, signature non fiable ou capacité corrélée |
 | `-20` | PE invalide, extension incohérente, module non signé/absent, comportement ou anti-debug |
 | `-10` | Autre signal exploitable / Other actionable signal |
 | `-5` | Signature Authenticode absente sur le fichier cible / Missing target-file Authenticode signature |

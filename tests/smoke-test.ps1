@@ -69,9 +69,11 @@ try {
         throw 'Un fichier signe a ete considere fiable ou non signe a tort.'
     }
 
-    $amsiSample = Join-Path $scratch 'amsi-indicator.exe'
-    Copy-Item -LiteralPath $exe -Destination $amsiSample
-    $stream = [IO.File]::Open($amsiSample, [IO.FileMode]::Append, [IO.FileAccess]::Write)
+    # Raw rule names and short byte patterns are not sufficient evidence. This
+    # fixture specifically guards against self-signature and substring matches.
+    $overlaySample = Join-Path $scratch 'raw-overlay.exe'
+    Copy-Item -LiteralPath $exe -Destination $overlaySample
+    $stream = [IO.File]::Open($overlaySample, [IO.FileMode]::Append, [IO.FileAccess]::Write)
     try {
         $marker = [Text.Encoding]::ASCII.GetBytes('AmsiScanBuffer')
         $stream.Write($marker, 0, $marker.Length)
@@ -80,33 +82,62 @@ try {
         $capabilities = [Text.Encoding]::ASCII.GetBytes(
             'VirtualAlloc VirtualProtect CreateRemoteThread NtAllocateVirtualMemory ' +
             'WriteProcessMemory amsi.dll lsass.exe MiniDumpWriteDump ' +
-            'powershell.exe CurrentVersion\Run IsDebuggerPresent')
+            'powershell.exe CurrentVersion\Run IsDebuggerPresent VMware')
         $stream.Write($capabilities, 0, $capabilities.Length)
     } finally {
         $stream.Dispose()
     }
-    $amsiReport = Join-Path $scratch 'amsi-indicator.json'
-    & $exe --scan $amsiSample -m amsi -o $amsiReport
-    if ($LASTEXITCODE -ne 0) { throw "Scan AMSI synthetique en echec ($LASTEXITCODE)." }
-    $amsiJson = Get-Content -LiteralPath $amsiReport -Raw | ConvertFrom-Json
-    if ($amsiJson.summary.deduplicated_alerts.category -notcontains
-        'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
-        throw 'Indicateur statique de contournement AMSI absent.'
+    $overlayReport = Join-Path $scratch 'raw-overlay.json'
+    & $exe --scan $overlaySample -m amsi -o $overlayReport
+    if ($LASTEXITCODE -ne 0) { throw "Scan overlay synthetique en echec ($LASTEXITCODE)." }
+    $overlayJson = Get-Content -LiteralPath $overlayReport -Raw | ConvertFrom-Json
+    if ($overlayJson.summary.deduplicated_alerts.category -contains
+            'ANTIVIRUS:AMSI_BYPASS_INDICATOR' -or
+        ($overlayJson.summary.deduplicated_alerts.observed -join ' ') -match
+            'import "IsDebuggerPresent"') {
+        throw 'Une chaine brute ou une signature embarquee a produit un faux positif.'
     }
-    foreach ($category in @('ANTIVIRUS:SUSPICIOUS_API', 'ANTIVIRUS:SUSPICIOUS_DLL',
-        'ANTIVIRUS:SUSPICIOUS_COMMAND', 'ANTIVIRUS:PERSISTENCE_INDICATOR',
-        'ANTIVIRUS:ANTI_ANALYSIS_INDICATOR', 'ANTIVIRUS:INJECTION_CAPABILITY',
-        'ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY')) {
-        if ($amsiJson.summary.deduplicated_alerts.category -notcontains $category) {
+
+    foreach ($category in @('ANTIVIRUS:SUSPICIOUS_COMMAND',
+        'ANTIVIRUS:PERSISTENCE_INDICATOR', 'ANTIVIRUS:CREDENTIAL_INDICATOR',
+        'ANTIVIRUS:ANTI_ANALYSIS_INDICATOR')) {
+        if ($overlayJson.summary.deduplicated_alerts.category -notcontains $category) {
             throw "Signal statique absent: $category"
         }
     }
 
+    # Positive managed AMSI indicator: the CLR metadata requirement prevents the
+    # scanner's own native rule strings from matching while preserving the rule.
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if (-not (Test-Path -LiteralPath $csc)) {
+        $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    }
+    if (-not (Test-Path -LiteralPath $csc)) { throw 'Compilateur C# de test absent.' }
+    $managedSource = Join-Path $scratch 'managed-amsi.cs'
+    $managedAmsi = Join-Path $scratch 'managed-amsi.exe'
+    Set-Content -LiteralPath $managedSource -Encoding ASCII -Value @'
+internal static class Program {
+    private const string TypeName = "AmsiUtils";
+    private const string FieldName = "amsiInitFailed";
+    public static int Main() { System.GC.KeepAlive(TypeName + FieldName); return 0; }
+}
+'@
+    & $csc /nologo /target:exe "/out:$managedAmsi" $managedSource
+    if ($LASTEXITCODE -ne 0) { throw 'Compilation du fixture AMSI impossible.' }
+    $amsiReport = Join-Path $scratch 'managed-amsi.json'
+    & $exe --scan $managedAmsi -m amsi -o $amsiReport
+    if ($LASTEXITCODE -ne 0) { throw "Scan AMSI gere en echec ($LASTEXITCODE)." }
+    $amsiJson = Get-Content -LiteralPath $amsiReport -Raw | ConvertFrom-Json
+    if ($amsiJson.summary.deduplicated_alerts.category -notcontains
+            'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
+        throw 'Indicateur AMSI gere confirme absent.'
+    }
+
     $fileComparison = Join-Path $scratch 'compare-files.json'
     $compareRule = Join-Path $scratch 'compare-rules.txt'
-    $amsiHash = (Get-FileHash -LiteralPath $amsiSample -Algorithm SHA256).Hash.ToLowerInvariant()
+    $amsiHash = (Get-FileHash -LiteralPath $overlaySample -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath $compareRule -Encoding ASCII -Value "sha256:$amsiHash compare-only"
-    & $exe --compare $benign $amsiSample --rules $compareRule -m amsi -o $fileComparison
+    & $exe --compare $benign $overlaySample --rules $compareRule -m amsi -o $fileComparison
     if ($LASTEXITCODE -ne 0) { throw "Comparaison de fichiers en echec ($LASTEXITCODE)." }
     $fileComparisonJson = Get-Content -LiteralPath $fileComparison -Raw | ConvertFrom-Json
     if ($fileComparisonJson.mode -ne 'compare' -or
@@ -126,6 +157,19 @@ try {
         if ($defaultJson.modules.name -notcontains $module) {
             throw "Module par defaut non execute: $module"
         }
+    }
+    $falsePositiveCategories = @('MEMORY:SHELLCODE', 'THREAD:SUSPICIOUS',
+        'SYSCALL:DIRECT', 'SYSCALL:STUB', 'STACK:UNBACKED', 'MODULE:STOMPING',
+        'INTEGRITY:NTDLL_PATCH', 'INTEGRITY:ETW_PATCH', 'INTEGRITY:AMSI_PATCH',
+        'ANTIVIRUS:AMSI_BYPASS_INDICATOR')
+    foreach ($category in $falsePositiveCategories) {
+        if ($defaultJson.summary.deduplicated_alerts.category -contains $category) {
+            throw "Faux positif sur le binaire de controle: $category"
+        }
+    }
+    if (($defaultJson.summary.deduplicated_alerts.observed -join ' ') -match
+            'import "IsDebuggerPresent"') {
+        throw 'IsDebuggerPresent detecte sans import PE correspondant.'
     }
     $targetSignatureFindings = @($defaultJson.summary.deduplicated_alerts | Where-Object {
         $_.observed -like "*$benign*" -and

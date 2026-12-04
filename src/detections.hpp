@@ -59,34 +59,49 @@ inline bool ListProcessModules(HANDLE hProcess, std::vector<HMODULE>& modules) {
     return false;
 }
 
+inline bool IsExecutableProtection(DWORD protection) {
+    if ((protection & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    switch (protection & 0xff) {
+        case PAGE_EXECUTE:
+        case PAGE_EXECUTE_READ:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool IsPrivateExecutableAddress(HANDLE process, uint64_t address,
+                                       MEMORY_BASIC_INFORMATION* information = nullptr) {
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (address == 0 || VirtualQueryEx(process, reinterpret_cast<void*>(address),
+            &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (information) *information = mbi;
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+        !IsExecutableProtection(mbi.Protect)) return false;
+    char mappedPath[MAX_PATH] = {};
+    return GetMappedFileNameA(process, mbi.BaseAddress, mappedPath, MAX_PATH) == 0;
+}
+
+inline const char* RecognizeCodePatch(const uint8_t* bytes, size_t size) {
+    if (!bytes || size == 0) return nullptr;
+    if (bytes[0] == 0xc3) return "RET patch";
+    if (size >= 3 && (bytes[0] == 0x31 || bytes[0] == 0x33) &&
+        bytes[1] == 0xc0 && bytes[2] == 0xc3) return "zero return patch";
+    if (size >= 6 && bytes[0] == 0xb8 && bytes[5] == 0xc3)
+        return "forced 32-bit return patch";
+    if (bytes[0] == 0xe9 || bytes[0] == 0xeb) return "relative jump hook";
+    if (size >= 2 && bytes[0] == 0xff && bytes[1] == 0x25)
+        return "indirect jump hook";
+    if (size >= 12 && bytes[0] == 0x48 && bytes[1] == 0xb8 &&
+        bytes[10] == 0xff && bytes[11] == 0xe0) return "absolute jump hook";
+    return nullptr;
+}
+
 // ============================================================================
 // Shellcode signature patterns for memory scanning
 // ============================================================================
-struct ShellcodeSignature {
-    const char*  Name;
-    const uint8_t* Pattern;
-    size_t       Length;
-    const uint8_t* Mask;   // 0xFF = exact match, 0x00 = wildcard
-};
-
-// Common x64 shellcode prologue patterns
-static const uint8_t SIG_SYSCALL_STUB[] = {
-    0x4C, 0x8B, 0xD1,        // mov r10, rcx
-    0xB8                      // mov eax, <SSN>
-};
-static const uint8_t MASK_SYSCALL_STUB[] = {
-    0xFF, 0xFF, 0xFF, 0xFF
-};
-
-static const uint8_t SIG_NOP_SLED[] = {
-    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
-};
-static const uint8_t MASK_NOP_SLED[] = {
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-
 // Windows API hash pattern (common in shellcode loaders)
 static const uint8_t SIG_API_HASH[] = {
     0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00  // mov rax, gs:[60h] (PEB access)
@@ -103,35 +118,20 @@ static const uint8_t MASK_MSF_EXEC[] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
 
-// Cobalt Strike beacon patterns
-static const uint8_t SIG_CS_BEACON[] = {
-    0x4D, 0x5A, 0x41, 0x52, 0x55, 0x48, 0x89, 0xE5  // MZ header + push rbp
-};
-static const uint8_t MASK_CS_BEACON[] = {
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-
-// Hook detection patterns (JMP rel32, JMP [RIP+x])
-static const uint8_t SIG_JMP_HOOK[] = { 0xE9 };           // JMP rel32
-static const uint8_t SIG_JMP_RIP[] = { 0xFF, 0x25 };      // JMP [RIP+offset]
-static const uint8_t SIG_MOV_RAX[] = { 0x48, 0xB8 };      // MOV RAX, imm64
-
-// ETW patch signatures
-static const uint8_t SIG_RET_PATCH[] = { 0xC3 };           // RET (single byte)
-static const uint8_t SIG_XOR_RET[]   = { 0x33, 0xC0, 0xC3 }; // XOR EAX,EAX; RET
-
 // ============================================================================
 // MODULE 1: Memory Scanner
 // ============================================================================
 class MemoryScanner {
 public:
     ModuleResult Scan(HANDLE hProcess, DWORD pid) {
+        (void)pid;
         ModuleResult result("Memory Scanner");
         auto start = std::chrono::high_resolution_clock::now();
+        std::set<uint64_t> classifiedRegions;
 
-        ScanRWXPages(hProcess, result);
-        ScanShellcodeSignatures(hProcess, pid, result);
-        ScanUnbackedExecutable(hProcess, result);
+        ScanShellcodeSignatures(hProcess, classifiedRegions, result);
+        ScanRWXPages(hProcess, classifiedRegions, result);
+        ScanUnbackedExecutable(hProcess, classifiedRegions, result);
 
         auto end = std::chrono::high_resolution_clock::now();
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
@@ -139,17 +139,17 @@ public:
     }
 
 private:
-    void ScanRWXPages(HANDLE hProcess, ModuleResult& result) {
+    void ScanRWXPages(HANDLE hProcess, std::set<uint64_t>& classifiedRegions,
+                      ModuleResult& result) {
         result.ChecksRun++;
         MEMORY_BASIC_INFORMATION mbi;
         uint8_t* addr = nullptr;
-        int rwxCount = 0;
-
         while (VirtualQueryEx(hProcess, addr, &mbi, sizeof(mbi))) {
-            if (mbi.State == MEM_COMMIT &&
-                mbi.Protect == PAGE_EXECUTE_READWRITE) {
+            if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                (mbi.Protect & 0xff) == PAGE_EXECUTE_READWRITE &&
+                (mbi.Protect & PAGE_GUARD) == 0 &&
+                classifiedRegions.count(reinterpret_cast<uint64_t>(mbi.BaseAddress)) == 0) {
 
-                rwxCount++;
                 char detail[256];
                 snprintf(detail, sizeof(detail),
                     "RWX page at 0x%p (Size: %zu bytes, Type: %s)",
@@ -165,76 +165,25 @@ private:
                     (uint64_t)mbi.BaseAddress
                 ));
                 result.DetectionsFound++;
+                classifiedRegions.insert(reinterpret_cast<uint64_t>(mbi.BaseAddress));
             }
             addr = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
         }
-
-        if (rwxCount == 0) {
-            // Check for RX pages that were recently RWX (now flipped)
-            addr = nullptr;
-            while (VirtualQueryEx(hProcess, addr, &mbi, sizeof(mbi))) {
-                if (mbi.State == MEM_COMMIT &&
-                    mbi.Type == MEM_PRIVATE &&
-                    (mbi.Protect == PAGE_EXECUTE_READ ||
-                     mbi.Protect == PAGE_EXECUTE)) {
-
-                    // Private executable memory that's not backed by a module
-                    // This is suspicious - could be VirtualProtect'd shellcode
-                    result.ChecksRun++;
-
-                    char modName[MAX_PATH] = {0};
-                    if (GetMappedFileNameA(hProcess, mbi.BaseAddress,
-                        modName, MAX_PATH) == 0) {
-                        // No mapped file - this is unbacked executable memory
-                        char detail[256];
-                        snprintf(detail, sizeof(detail),
-                            "Private executable memory at 0x%p (%zu bytes) - "
-                            "possibly VirtualProtect'd from RWX",
-                            mbi.BaseAddress, mbi.RegionSize);
-
-                        result.Alerts.push_back(Alert(
-                            Severity::MEDIUM,
-                            DetectionCategory::MEMORY_UNBACKED,
-                            "Unbacked private executable memory detected",
-                            detail,
-                            (uint64_t)mbi.BaseAddress
-                        ));
-                        result.DetectionsFound++;
-                    }
-                }
-                addr = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
-            }
-        }
     }
 
-    void ScanShellcodeSignatures(HANDLE hProcess, DWORD pid, ModuleResult& result) {
+    void ScanShellcodeSignatures(HANDLE hProcess,
+                                 std::set<uint64_t>& classifiedRegions,
+                                 ModuleResult& result) {
         result.ChecksRun++;
         MEMORY_BASIC_INFORMATION mbi;
         uint8_t* addr = nullptr;
 
-        // Get list of module base addresses to skip known module code
-        std::set<uint64_t> modulePages;
-        std::vector<HMODULE> modules;
-        if (ListProcessModules(hProcess, modules)) {
-            for (HMODULE module : modules) {
-                MODULEINFO mi;
-                if (GetModuleInformation(hProcess, module, &mi, sizeof(mi))) {
-                    uint64_t base = (uint64_t)mi.lpBaseOfDll;
-                    for (uint64_t p = base; p < base + mi.SizeOfImage; p += 0x1000) {
-                        modulePages.insert(p & ~0xFFF);
-                    }
-                }
-            }
-        }
-
         while (VirtualQueryEx(hProcess, addr, &mbi, sizeof(mbi))) {
-            if (mbi.State == MEM_COMMIT &&
-                (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
-
-                // Skip known module pages
-                uint64_t pageBase = (uint64_t)mbi.BaseAddress & ~0xFFF;
-                if (modulePages.count(pageBase)) {
+            if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                IsExecutableProtection(mbi.Protect)) {
+                char mappedPath[MAX_PATH] = {};
+                if (GetMappedFileNameA(hProcess, mbi.BaseAddress,
+                        mappedPath, MAX_PATH) != 0) {
                     addr = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
                     continue;
                 }
@@ -248,37 +197,29 @@ private:
                 if (ReadProcessMemory(hProcess, mbi.BaseAddress,
                     buffer.data(), regionSize, &bytesRead)) {
 
-                    // Check each signature
-                    CheckSignature(buffer.data(), bytesRead,
-                        SIG_MSF_EXEC, MASK_MSF_EXEC, sizeof(SIG_MSF_EXEC),
-                        "Metasploit-style shellcode prologue",
-                        (uint64_t)mbi.BaseAddress, result);
-
-                    CheckSignature(buffer.data(), bytesRead,
-                        SIG_API_HASH, MASK_API_HASH, sizeof(SIG_API_HASH),
-                        "PEB access pattern (gs:[60h]) - shellcode API resolution",
-                        (uint64_t)mbi.BaseAddress, result);
-
-                    CheckSignature(buffer.data(), bytesRead,
-                        SIG_NOP_SLED, MASK_NOP_SLED, sizeof(SIG_NOP_SLED),
-                        "NOP sled detected (16+ consecutive NOPs)",
-                        (uint64_t)mbi.BaseAddress, result);
-
-                    CheckSignature(buffer.data(), bytesRead,
-                        SIG_CS_BEACON, MASK_CS_BEACON, sizeof(SIG_CS_BEACON),
-                        "Cobalt Strike beacon-like pattern",
-                        (uint64_t)mbi.BaseAddress, result);
-
-                    // Check for syscall stubs outside ntdll
-                    CheckSyscallStubs(buffer.data(), bytesRead,
-                        (uint64_t)mbi.BaseAddress, result);
+                    // A short PEB access or stack-alignment sequence is common in
+                    // legitimate code. Require both families in private executable
+                    // memory before classifying the region as shellcode.
+                    if (HasSignature(buffer.data(), bytesRead, SIG_MSF_EXEC,
+                            MASK_MSF_EXEC, sizeof(SIG_MSF_EXEC)) &&
+                        HasSignature(buffer.data(), bytesRead, SIG_API_HASH,
+                            MASK_API_HASH, sizeof(SIG_API_HASH))) {
+                        CheckSignature(buffer.data(), bytesRead,
+                            SIG_MSF_EXEC, MASK_MSF_EXEC, sizeof(SIG_MSF_EXEC),
+                            "Correlated shellcode prologue and PEB access pattern",
+                            (uint64_t)mbi.BaseAddress, result);
+                        classifiedRegions.insert(
+                            reinterpret_cast<uint64_t>(mbi.BaseAddress));
+                    }
                 }
             }
             addr = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
         }
     }
 
-    void ScanUnbackedExecutable(HANDLE hProcess, ModuleResult& result) {
+    void ScanUnbackedExecutable(HANDLE hProcess,
+                                const std::set<uint64_t>& classifiedRegions,
+                                ModuleResult& result) {
         result.ChecksRun++;
         MEMORY_BASIC_INFORMATION mbi;
         uint8_t* addr = nullptr;
@@ -287,8 +228,9 @@ private:
         while (VirtualQueryEx(hProcess, addr, &mbi, sizeof(mbi))) {
             if (mbi.State == MEM_COMMIT &&
                 mbi.Type == MEM_PRIVATE &&
-                (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+                IsExecutableProtection(mbi.Protect) &&
+                (mbi.Protect & 0xff) != PAGE_EXECUTE_READWRITE &&
+                classifiedRegions.count(reinterpret_cast<uint64_t>(mbi.BaseAddress)) == 0) {
 
                 char modName[MAX_PATH] = {0};
                 if (GetMappedFileNameA(hProcess, mbi.BaseAddress,
@@ -348,36 +290,23 @@ private:
         }
     }
 
-    void CheckSyscallStubs(const uint8_t* data, size_t size,
-                           uint64_t baseAddr, ModuleResult& result) {
-        // Look for "mov r10, rcx; mov eax, XX; syscall" pattern
-        for (size_t i = 0; i + 12 <= size; i++) {
-            if (data[i]   == 0x4C && data[i+1] == 0x8B && data[i+2] == 0xD1 &&  // mov r10, rcx
-                data[i+3] == 0xB8) {  // mov eax, imm32
-                // Check for syscall instruction nearby
-                for (size_t j = i + 7; j < i + 24 && j + 1 < size; j++) {
-                    if (data[j] == 0x0F && data[j+1] == 0x05) {  // syscall
-                        char detail[256];
-                        uint32_t ssn = *(uint32_t*)(data + i + 4);
-                        snprintf(detail, sizeof(detail),
-                            "Syscall stub (SSN: 0x%X) at 0x%llX - "
-                            "direct syscall outside ntdll",
-                            ssn, (unsigned long long)(baseAddr + i));
-
-                        result.Alerts.push_back(Alert(
-                            Severity::CRITICAL,
-                            DetectionCategory::SYSCALL_DIRECT,
-                            "Direct syscall stub detected in non-system memory",
-                            detail,
-                            baseAddr + i
-                        ));
-                        result.DetectionsFound++;
-                        return;
-                    }
+    static bool HasSignature(const uint8_t* data, size_t size,
+                             const uint8_t* sig, const uint8_t* mask,
+                             size_t sigLen) {
+        if (!data || !sig || !mask || sigLen == 0 || size < sigLen) return false;
+        for (size_t i = 0; i <= size - sigLen; ++i) {
+            bool match = true;
+            for (size_t j = 0; j < sigLen; ++j) {
+                if ((data[i + j] & mask[j]) != (sig[j] & mask[j])) {
+                    match = false;
+                    break;
                 }
             }
+            if (match) return true;
         }
+        return false;
     }
+
 };
 
 // ============================================================================
@@ -397,12 +326,8 @@ public:
         // Read clean ntdll from disk
         auto diskBytes = ReadFileBytes(ntdllPath);
         if (diskBytes.empty()) {
-            result.ChecksRun++;
-            result.Alerts.push_back(Alert(
-                Severity::INFO,
-                DetectionCategory::NTDLL_HOOK,
-                "Could not read ntdll.dll from disk for comparison"
-            ));
+            result.Diagnostics.push_back(
+                "Could not read ntdll.dll from disk for comparison.");
             auto end = std::chrono::high_resolution_clock::now();
             result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
             return result;
@@ -410,6 +335,7 @@ public:
 
         auto diskPE = ParsePE(diskBytes.data(), diskBytes.size());
         if (!diskPE.Valid) {
+            result.Diagnostics.push_back("The on-disk ntdll image is not a valid PE.");
             auto end = std::chrono::high_resolution_clock::now();
             result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
             return result;
@@ -434,6 +360,8 @@ public:
         }
 
         if (!hNtdll) {
+            result.Diagnostics.push_back(
+                "ntdll.dll is not available in the current module snapshot.");
             auto end = std::chrono::high_resolution_clock::now();
             result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
             return result;
@@ -443,6 +371,7 @@ public:
         const uint8_t* diskText;
         uint32_t textSize, textRVA;
         if (!GetTextSection(diskPE, diskBytes.data(), &diskText, &textSize, &textRVA)) {
+            result.Diagnostics.push_back("The ntdll .text section is unavailable.");
             auto end = std::chrono::high_resolution_clock::now();
             result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
             return result;
@@ -453,6 +382,7 @@ public:
         std::vector<uint8_t> memText(textSize);
         SIZE_T bytesRead;
         if (!ReadProcessMemory(hProcess, memTextAddr, memText.data(), textSize, &bytesRead)) {
+            result.Diagnostics.push_back("The in-memory ntdll .text section is unreadable.");
             auto end = std::chrono::high_resolution_clock::now();
             result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
             return result;
@@ -500,7 +430,13 @@ public:
             const uint8_t* memFunc  = memText.data() + funcOffset;
 
             if (memcmp(diskFunc, memFunc, cmpSize) != 0) {
-                // Detected modification!
+                const char* hookType = RecognizeCodePatch(memFunc, cmpSize);
+                if (!hookType) {
+                    result.Diagnostics.push_back(std::string(criticalFuncs[i]) +
+                        " differs from the disk image, but no supported patch pattern "
+                        "was confirmed.");
+                    continue;
+                }
                 char detail[512];
                 char diskHex[64] = {0}, memHex[64] = {0};
 
@@ -513,22 +449,11 @@ public:
                     "%s patched! Disk: [%s] Memory: [%s]",
                     criticalFuncs[i], diskHex, memHex);
 
-                // Determine hook type
-                Severity sev = Severity::CRITICAL;
-                const char* hookType = "Unknown hook";
-
-                if (memFunc[0] == 0xE9) hookType = "JMP rel32 hook (inline)";
-                else if (memFunc[0] == 0xFF && memFunc[1] == 0x25) hookType = "JMP [RIP+offset] hook";
-                else if (memFunc[0] == 0x48 && memFunc[1] == 0xB8) hookType = "MOV RAX, imm64 hook";
-                else if (memFunc[0] == 0xC3) hookType = "RET patch (function disabled)";
-                else if (memFunc[0] == 0x33 && memFunc[1] == 0xC0 && memFunc[2] == 0xC3)
-                    hookType = "XOR EAX,EAX; RET (return success)";
-
                 char hookDetail[768];
                 snprintf(hookDetail, sizeof(hookDetail), "%s - Hook type: %s", detail, hookType);
 
                 result.Alerts.push_back(Alert(
-                    sev,
+                    Severity::CRITICAL,
                     DetectionCategory::NTDLL_HOOK,
                     std::string("NTDLL function hooked: ") + criticalFuncs[i],
                     hookDetail,
@@ -562,13 +487,9 @@ public:
                 "%d bytes differ in .text section (%zu bytes total, %.2f%% modified)",
                 patchedBytes, compareSize, (float)patchedBytes / compareSize * 100);
 
-            result.Alerts.push_back(Alert(
-                (patchedBytes > 100) ? Severity::CRITICAL : Severity::HIGH,
-                DetectionCategory::NTDLL_HOOK,
-                "NTDLL .text section integrity violation",
-                detail
-            ));
-            result.DetectionsFound++;
+            result.Diagnostics.push_back(std::string(
+                "NTDLL .text differs from the disk reference: ") + detail +
+                ". Only recognized function-entry patches are alerted.");
         }
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -659,21 +580,19 @@ private:
 
         // Compare
         if (memcmp(diskFunc, memBytes, 16) != 0) {
+            const char* patchType = RecognizeCodePatch(memBytes, 16);
+            if (!patchType) {
+                result.Diagnostics.push_back(std::string(funcName) +
+                    " differs from the disk image, but no supported ETW patch "
+                    "pattern was confirmed.");
+                return;
+            }
             char detail[512];
             char diskHex[64] = {0}, memHex[64] = {0};
             for (int b = 0; b < 8; b++) {
                 snprintf(diskHex + b*3, 4, "%02X ", diskFunc[b]);
                 snprintf(memHex + b*3, 4, "%02X ", memBytes[b]);
             }
-
-            // Identify patch type
-            const char* patchType = "Modified";
-            if (memBytes[0] == 0xC3) patchType = "RET (function disabled)";
-            else if (memBytes[0] == 0x33 && memBytes[1] == 0xC0 && memBytes[2] == 0xC3)
-                patchType = "XOR EAX,EAX; RET (returns success, no-op)";
-            else if (memBytes[0] == 0xE9) patchType = "JMP hook (redirected)";
-            else if (memBytes[0] == 0x48 && memBytes[1] == 0x31 && memBytes[2] == 0xC0)
-                patchType = "XOR RAX,RAX; ... (zeroed return)";
 
             snprintf(detail, sizeof(detail),
                 "%s patched: %s | Disk: [%s] Mem: [%s]",
@@ -732,8 +651,9 @@ public:
         CheckAmsiFunction(hProcess, hAmsi, "AmsiOpenSession", result);
         CheckAmsiFunction(hProcess, hAmsi, "AmsiScanString", result);
 
-        // Check for AmsiInitFailed flag manipulation
-        CheckAmsiContext(hProcess, hAmsi, result);
+        result.Diagnostics.push_back(
+            "AMSI mutable .data is not compared: runtime state is not a reliable "
+            "AmsiInitFailed indicator.");
 
         auto end = std::chrono::high_resolution_clock::now();
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
@@ -771,21 +691,18 @@ private:
         const uint8_t* diskFunc = diskBytes.data() + diskOffset;
 
         if (memcmp(diskFunc, memBytes, 16) != 0) {
+            const char* patchType = RecognizeCodePatch(memBytes, 16);
+            if (!patchType) {
+                result.Diagnostics.push_back(std::string(funcName) +
+                    " differs from the disk image, but no supported AMSI patch "
+                    "pattern was confirmed.");
+                return;
+            }
             char detail[512];
             char memHex[64] = {0};
             for (int b = 0; b < 8; b++) {
                 snprintf(memHex + b*3, 4, "%02X ", memBytes[b]);
             }
-
-            const char* patchType = "Modified";
-            if (memBytes[0] == 0xB8 && memBytes[5] == 0xC3)
-                patchType = "MOV EAX, imm32; RET (forced return value)";
-            else if (memBytes[0] == 0xC3)
-                patchType = "RET (function disabled)";
-            else if (memBytes[0] == 0x33 && memBytes[1] == 0xC0 && memBytes[2] == 0xC3)
-                patchType = "XOR EAX,EAX; RET (returns S_OK)";
-            else if (memBytes[0] == 0xE9)
-                patchType = "JMP hook (redirected)";
 
             snprintf(detail, sizeof(detail),
                 "%s patch: %s | Bytes: [%s]", funcName, patchType, memHex);
@@ -801,50 +718,6 @@ private:
         }
     }
 
-    void CheckAmsiContext(HANDLE hProcess, HMODULE hAmsi, ModuleResult& result) {
-        result.ChecksRun++;
-        // Check .data section for AmsiInitFailed flag manipulation
-        // The flag is in the .data section of amsi.dll
-        char sysDir[MAX_PATH];
-        GetSystemDirectoryA(sysDir, MAX_PATH);
-        std::string amsiPath = std::string(sysDir) + "\\amsi.dll";
-
-        auto diskBytes = ReadFileBytes(amsiPath);
-        if (diskBytes.empty()) return;
-
-        auto diskPE = ParsePE(diskBytes.data(), diskBytes.size());
-        if (!diskPE.Valid) return;
-
-        // Find .data section
-        for (auto& sec : diskPE.Sections) {
-            if (strcmp(sec.Name, ".data") == 0) {
-                std::vector<uint8_t> diskData(sec.RawSize);
-                if (sec.RawOffset + sec.RawSize <= diskBytes.size()) {
-                    memcpy(diskData.data(), diskBytes.data() + sec.RawOffset, sec.RawSize);
-                }
-
-                std::vector<uint8_t> memData(sec.VirtualSize);
-                SIZE_T bytesRead;
-                void* dataAddr = (uint8_t*)hAmsi + sec.VirtualAddress;
-                if (ReadProcessMemory(hProcess, dataAddr, memData.data(),
-                    sec.VirtualSize, &bytesRead)) {
-
-                    size_t cmpSize = min(sec.RawSize, (uint32_t)bytesRead);
-                    if (memcmp(diskData.data(), memData.data(), cmpSize) != 0) {
-                        result.Alerts.push_back(Alert(
-                            Severity::HIGH,
-                            DetectionCategory::AMSI_PATCH,
-                            "AMSI .data section modified (possible AmsiInitFailed manipulation)",
-                            "The .data section of amsi.dll has been modified in memory",
-                            (uint64_t)dataAddr
-                        ));
-                        result.DetectionsFound++;
-                    }
-                }
-                break;
-            }
-        }
-    }
 };
 
 // ============================================================================
@@ -855,26 +728,6 @@ public:
     ModuleResult Analyze(HANDLE hProcess, DWORD targetPid) {
         ModuleResult result("Thread Analyzer");
         auto start = std::chrono::high_resolution_clock::now();
-
-        // Get module info for validating thread start addresses
-        std::vector<std::pair<uint64_t, uint64_t>> moduleRanges; // base, end
-        std::map<uint64_t, std::string> moduleNames;
-
-        std::vector<HMODULE> modules;
-        if (ListProcessModules(hProcess, modules)) {
-            for (HMODULE module : modules) {
-                MODULEINFO mi;
-                char modName[MAX_PATH];
-                if (GetModuleInformation(hProcess, module, &mi, sizeof(mi)) &&
-                    GetModuleFileNameExA(hProcess, module, modName, MAX_PATH)) {
-
-                    uint64_t base = (uint64_t)mi.lpBaseOfDll;
-                    uint64_t end  = base + mi.SizeOfImage;
-                    moduleRanges.push_back({base, end});
-                    moduleNames[base] = modName;
-                }
-            }
-        }
 
         // Enumerate threads
         HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -911,27 +764,19 @@ public:
 
                         uint64_t addr = (uint64_t)startAddr;
 
-                        // Check if start address is within a known module
-                        bool inModule = false;
-                        std::string moduleName;
-                        for (auto& range : moduleRanges) {
-                            if (addr >= range.first && addr < range.second) {
-                                inModule = true;
-                                moduleName = moduleNames[range.first];
-                                break;
-                            }
-                        }
-
-                        if (!inModule && addr != 0) {
+                        MEMORY_BASIC_INFORMATION memory = {};
+                        if (IsPrivateExecutableAddress(hProcess, addr, &memory)) {
                             char detail[256];
                             snprintf(detail, sizeof(detail),
-                                "Thread %lu start address 0x%llX is not backed by any module",
-                                te.th32ThreadID, (unsigned long long)addr);
+                                "Thread %lu start address 0x%llX is in private executable "
+                                "memory (allocation 0x%p, protection 0x%lX)",
+                                te.th32ThreadID, (unsigned long long)addr,
+                                memory.AllocationBase, memory.Protect);
 
                             result.Alerts.push_back(Alert(
-                                Severity::CRITICAL,
+                                Severity::HIGH,
                                 DetectionCategory::THREAD_SUSPICIOUS,
-                                "Thread with unbacked start address detected",
+                                "Thread starts in unbacked private executable memory",
                                 detail,
                                 addr,
                                 te.th32ThreadID
@@ -957,9 +802,9 @@ public:
                             (unsigned long long)ctx.Dr2, (unsigned long long)ctx.Dr3);
 
                         result.Alerts.push_back(Alert(
-                            Severity::MEDIUM,
+                            Severity::INFO,
                             DetectionCategory::ANTIDEBUG_HWBP,
-                            "Hardware breakpoints set (possible anti-debug or hook mechanism)",
+                            "Hardware breakpoints observed on a thread",
                             detail,
                             0, te.th32ThreadID
                         ));
@@ -1079,12 +924,15 @@ private:
             const uint8_t* diskText = diskBytes.data() + sec.RawOffset;
 
             // Read section from memory
-            std::vector<uint8_t> memText(sec.VirtualSize);
+            const size_t requested = (std::min)(
+                static_cast<size_t>(sec.RawSize), static_cast<size_t>(sec.VirtualSize));
+            if (requested == 0) continue;
+            std::vector<uint8_t> memText(requested);
             SIZE_T bytesRead;
             void* memAddr = (uint8_t*)hMod + sec.VirtualAddress;
 
             if (!ReadProcessMemory(hProcess, memAddr, memText.data(),
-                sec.VirtualSize, &bytesRead)) continue;
+                requested, &bytesRead)) continue;
 
             // Skip ntdll and other system DLLs (handled by NTDLL checker)
             std::string path(modPath);
@@ -1093,22 +941,35 @@ private:
             if (path.find("amsi.dll") != std::string::npos) continue;
 
             // Compare
-            size_t cmpSize = min(sec.RawSize, (uint32_t)bytesRead);
+            size_t cmpSize = (std::min)(requested, static_cast<size_t>(bytesRead));
+            std::set<uint32_t> relocatedBytes;
+            for (const auto& relocation : diskPE.Relocations) {
+                for (uint8_t offset = 0; offset < relocation.Size; ++offset) {
+                    relocatedBytes.insert(relocation.RVA + offset);
+                }
+            }
             int diffBytes = 0;
+            size_t currentRun = 0, longestRun = 0;
             for (size_t j = 0; j < cmpSize; j++) {
-                if (diskText[j] != memText[j]) diffBytes++;
+                const uint32_t rva = sec.VirtualAddress + static_cast<uint32_t>(j);
+                if (relocatedBytes.count(rva) == 0 && diskText[j] != memText[j]) {
+                    ++diffBytes;
+                    longestRun = (std::max)(longestRun, ++currentRun);
+                } else {
+                    currentRun = 0;
+                }
             }
 
             // If significant portion is different, it's likely module stomping
             if (diffBytes > 0) {
                 float diffPct = (float)diffBytes / cmpSize * 100;
 
-                if (diffPct > 10.0f) {
+                if (diffPct > 10.0f && longestRun >= 32) {
                     char detail[512];
                     snprintf(detail, sizeof(detail),
-                        "%s .text section: %d/%zu bytes differ (%.1f%%) - "
-                        "likely module stomping",
-                        modPath, diffBytes, cmpSize, diffPct);
+                        "%s .text section: %d/%zu non-relocation bytes differ "
+                        "(%.1f%%, longest run %zu) - likely module stomping",
+                        modPath, diffBytes, cmpSize, diffPct, longestRun);
 
                     result.Alerts.push_back(Alert(
                         Severity::CRITICAL,
@@ -1118,11 +979,12 @@ private:
                         (uint64_t)memAddr
                     ));
                     result.DetectionsFound++;
-                } else if (diffPct > 1.0f) {
+                } else if (diffPct > 1.0f && longestRun >= 16) {
                     char detail[512];
                     snprintf(detail, sizeof(detail),
-                        "%s .text section: %d/%zu bytes differ (%.1f%%)",
-                        modPath, diffBytes, cmpSize, diffPct);
+                        "%s .text section: %d/%zu non-relocation bytes differ "
+                        "(%.1f%%, longest run %zu)",
+                        modPath, diffBytes, cmpSize, diffPct, longestRun);
 
                     result.Alerts.push_back(Alert(
                         Severity::MEDIUM,
@@ -1132,6 +994,10 @@ private:
                         (uint64_t)memAddr
                     ));
                     result.DetectionsFound++;
+                } else {
+                    result.Diagnostics.push_back(std::string(modPath) +
+                        " has isolated .text differences below the module-stomping "
+                        "confidence threshold.");
                 }
             }
             break; // Only check .text
@@ -1149,7 +1015,6 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
 
         // Get ntdll address range
-        HMODULE hNtdll = nullptr;
         MODULEINFO ntdllInfo = {};
         std::vector<HMODULE> modules;
 
@@ -1160,7 +1025,6 @@ public:
                     std::string name(modName);
                     for (auto& c : name) c = (char)tolower(c);
                     if (name.find("ntdll.dll") != std::string::npos) {
-                        hNtdll = module;
                         GetModuleInformation(hProcess, module, &ntdllInfo, sizeof(ntdllInfo));
                         break;
                     }
@@ -1178,8 +1042,7 @@ public:
 
         while (VirtualQueryEx(hProcess, addr, &mbi, sizeof(mbi))) {
             if (mbi.State == MEM_COMMIT &&
-                (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+                IsExecutableProtection(mbi.Protect)) {
 
                 uint64_t regionBase = (uint64_t)mbi.BaseAddress;
                 uint64_t regionEnd  = regionBase + mbi.RegionSize;
@@ -1210,45 +1073,38 @@ public:
                 if (ReadProcessMemory(hProcess, mbi.BaseAddress,
                     buffer.data(), scanSize, &bytesRead)) {
 
-                    for (size_t j = 0; j + 1 < bytesRead; j++) {
-                        // syscall = 0F 05
-                        if (buffer[j] == 0x0F && buffer[j+1] == 0x05) {
-                            // Check if this looks like a syscall stub
-                            // Look backwards for mov r10, rcx pattern
-                            bool isSyscallStub = false;
-                            if (j >= 7) {
-                                for (int k = 1; k <= 12 && (int)j - k >= 0; k++) {
-                                    size_t checkPos = j - k;
-                                    if (checkPos + 2 < bytesRead &&
-                                        buffer[checkPos] == 0x4C &&
-                                        buffer[checkPos+1] == 0x8B &&
-                                        buffer[checkPos+2] == 0xD1) {
-                                        isSyscallStub = true;
-                                        break;
-                                    }
-                                }
+                    for (size_t j = 0; j + 10 < bytesRead; ++j) {
+                        // Validate a complete x64 stub instead of flagging every
+                        // incidental 0F 05 byte pair in executable code.
+                        if (buffer[j] != 0x4c || buffer[j + 1] != 0x8b ||
+                            buffer[j + 2] != 0xd1 || buffer[j + 3] != 0xb8) continue;
+                        uint32_t serviceNumber = 0;
+                        memcpy(&serviceNumber, buffer.data() + j + 4, sizeof(serviceNumber));
+                        if (serviceNumber > 0x2000) continue;
+
+                        size_t syscallOffset = std::string::npos;
+                        const size_t searchEnd = (std::min)(bytesRead, j + 28);
+                        for (size_t cursor = j + 8; cursor + 2 < searchEnd; ++cursor) {
+                            if (buffer[cursor] == 0x0f && buffer[cursor + 1] == 0x05 &&
+                                buffer[cursor + 2] == 0xc3) {
+                                syscallOffset = cursor;
+                                break;
                             }
-
-                            char detail[256];
-                            snprintf(detail, sizeof(detail),
-                                "syscall instruction at 0x%llX (region: %s) %s",
-                                (unsigned long long)(regionBase + j),
-                                modStr.empty() ? "unbacked" : modStr.c_str(),
-                                isSyscallStub ? "- matches syscall stub pattern" : "");
-
-                            result.Alerts.push_back(Alert(
-                                isSyscallStub ? Severity::CRITICAL : Severity::HIGH,
-                                isSyscallStub ? DetectionCategory::SYSCALL_STUB :
-                                    DetectionCategory::SYSCALL_DIRECT,
-                                "Direct syscall instruction found outside ntdll/win32u",
-                                detail,
-                                regionBase + j
-                            ));
-                            result.DetectionsFound++;
-
-                            j += 2; // Skip past this syscall
-                            if (result.DetectionsFound >= 10) break; // Limit
                         }
+                        if (syscallOffset == std::string::npos) continue;
+
+                        char detail[320];
+                        snprintf(detail, sizeof(detail),
+                            "Canonical x64 syscall stub at 0x%llX (SSN 0x%X, region: %s)",
+                            (unsigned long long)(regionBase + j), serviceNumber,
+                            modStr.empty() ? "private/unbacked" : modStr.c_str());
+                        result.Alerts.push_back(Alert(
+                            Severity::CRITICAL, DetectionCategory::SYSCALL_STUB,
+                            "Canonical direct syscall stub found outside ntdll/win32u",
+                            detail, regionBase + j));
+                        ++result.DetectionsFound;
+                        j = syscallOffset + 2;
+                        if (result.DetectionsFound >= 10) break;
                     }
                 }
             }
@@ -1292,10 +1148,10 @@ private:
                 sizeof(elevation), &size)) {
                 if (elevation.TokenIsElevated) {
                     result.Alerts.push_back(Alert(
-                        Severity::LOW,
+                        Severity::INFO,
                         DetectionCategory::BEHAVIOR_SUSPICIOUS,
-                        "Process is running with elevated privileges",
-                        "The process token is marked as elevated"
+                        "Elevated process token observed",
+                        "Elevation is contextual and is not malicious by itself"
                     ));
                     result.DetectionsFound++;
                 }
@@ -1311,12 +1167,9 @@ private:
 
         PROCESSENTRY32W pe = {};
         pe.dwSize = sizeof(pe);
-        int childCount = 0;
-
         if (Process32FirstW(hSnap, &pe)) {
             do {
                 if (pe.th32ParentProcessID == targetPid) {
-                    childCount++;
                     const auto childName = ProcessNameToAnsi(pe.szExeFile);
                     char detail[256];
                     snprintf(detail, sizeof(detail),
@@ -1324,9 +1177,9 @@ private:
                         childName.c_str(), pe.th32ProcessID);
 
                     result.Alerts.push_back(Alert(
-                        Severity::MEDIUM,
+                        Severity::INFO,
                         DetectionCategory::BEHAVIOR_SUSPICIOUS,
-                        "Suspicious child process spawned",
+                        "Child process observed",
                         detail,
                         0, pe.th32ProcessID
                     ));
@@ -1344,6 +1197,7 @@ private:
 class AntiDebugDetector {
 public:
     ModuleResult Detect(HANDLE hProcess, DWORD targetPid) {
+        (void)targetPid;
         ModuleResult result("Anti-Debug Detector");
         auto start = std::chrono::high_resolution_clock::now();
 
@@ -1385,7 +1239,7 @@ private:
                     "PEB.BeingDebugged flag is set",
                     "Process is being debugged (PEB flag)"
                 ));
-                // This is informational, not a detection
+                ++result.DetectionsFound;
             }
         }
     }
@@ -1412,10 +1266,10 @@ private:
             // = 0x70 when debugger attached
             if (ntGlobalFlag & 0x70) {
                 result.Alerts.push_back(Alert(
-                    Severity::LOW,
+                    Severity::INFO,
                     DetectionCategory::ANTIDEBUG_PEB,
-                    "NtGlobalFlag indicates debugger (heap debug flags set)",
-                    "Process may have been started under a debugger"
+                    "Heap debug flags observed in NtGlobalFlag",
+                    "This indicates a debugging environment, not anti-debug behavior by itself"
                 ));
                 result.DetectionsFound++;
             }
@@ -1447,25 +1301,8 @@ public:
         ModuleResult result("Call Stack Inspector");
         auto start = std::chrono::high_resolution_clock::now();
 
-        // Get module ranges
-        std::vector<std::pair<uint64_t, uint64_t>> moduleRanges;
-        std::map<uint64_t, std::string> moduleNames;
-
-        std::vector<HMODULE> modules;
-        if (ListProcessModules(hProcess, modules)) {
-            for (HMODULE module : modules) {
-                MODULEINFO mi;
-                char modName[MAX_PATH];
-                if (GetModuleInformation(hProcess, module, &mi, sizeof(mi)) &&
-                    GetModuleFileNameExA(hProcess, module, modName, MAX_PATH)) {
-                    uint64_t base = (uint64_t)mi.lpBaseOfDll;
-                    moduleRanges.push_back({base, base + mi.SizeOfImage});
-                    moduleNames[base] = modName;
-                }
-            }
-        }
-
-        // Walk threads and check call stacks
+        // Inspect suspended thread contexts. Raw stack slots are deliberately not
+        // treated as frames: doing so confuses ordinary data with return addresses.
         HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (hSnap == INVALID_HANDLE_VALUE) {
             auto end = std::chrono::high_resolution_clock::now();
@@ -1502,87 +1339,26 @@ public:
                 CONTEXT ctx = {};
                 ctx.ContextFlags = CONTEXT_FULL;
                 if (GetThreadContext(hThread, &ctx)) {
-                    // Read the native instruction and stack pointers.
+                    // Read the native instruction pointer.
                     uint64_t rip = ctx.Rip;
-                    uint64_t rsp = ctx.Rsp;
-
-                    // Check current RIP
-                    bool ripBacked = false;
-                    for (auto& range : moduleRanges) {
-                        if (rip >= range.first && rip < range.second) {
-                            ripBacked = true;
-                            break;
-                        }
-                    }
-
-                    if (!ripBacked && rip != 0) {
+                    MEMORY_BASIC_INFORMATION memory = {};
+                    if (IsPrivateExecutableAddress(hProcess, rip, &memory)) {
                         char detail[256];
                         snprintf(detail, sizeof(detail),
-                            "Thread %lu RIP=0x%llX is not within any loaded module",
-                            te.th32ThreadID, (unsigned long long)rip);
+                            "Thread %lu RIP=0x%llX is in private executable memory "
+                            "(allocation 0x%p, protection 0x%lX)",
+                            te.th32ThreadID, (unsigned long long)rip,
+                            memory.AllocationBase, memory.Protect);
 
                         result.Alerts.push_back(Alert(
-                            Severity::CRITICAL,
+                            Severity::HIGH,
                             DetectionCategory::CALLSTACK_UNBACKED,
-                            "Thread executing from unbacked memory",
+                            "Thread RIP is in unbacked private executable memory",
                             detail, rip, te.th32ThreadID
                         ));
                         result.DetectionsFound++;
                     }
 
-                    // Read stack frames (return addresses)
-                    uint64_t stackAddrs[32];
-                    SIZE_T bytesRead;
-                    if (ReadProcessMemory(hProcess, (void*)rsp, stackAddrs,
-                        sizeof(stackAddrs), &bytesRead)) {
-
-                        int frameCount = (int)(bytesRead / sizeof(uint64_t));
-                        int unbackedFrames = 0;
-
-                        for (int f = 0; f < frameCount; f++) {
-                            if (stackAddrs[f] == 0) continue;
-
-                            bool frameBacked = false;
-                            for (auto& range : moduleRanges) {
-                                if (stackAddrs[f] >= range.first &&
-                                    stackAddrs[f] < range.second) {
-                                    frameBacked = true;
-                                    break;
-                                }
-                            }
-
-                            // Only flag if it looks like a code address (high bits set for kernel)
-                            if (!frameBacked &&
-                                stackAddrs[f] > 0x10000 &&
-                                stackAddrs[f] < 0x7FFFFFFFFFFF) {
-
-                                // Verify it's actually executable
-                                MEMORY_BASIC_INFORMATION mbi;
-                                if (VirtualQueryEx(hProcess, (void*)stackAddrs[f],
-                                    &mbi, sizeof(mbi))) {
-                                    if (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                                        PAGE_EXECUTE_READWRITE)) {
-                                        unbackedFrames++;
-                                    }
-                                }
-                            }
-                        }
-
-                        if (unbackedFrames > 0) {
-                            char detail[256];
-                            snprintf(detail, sizeof(detail),
-                                "Thread %lu has %d unbacked return addresses on stack",
-                                te.th32ThreadID, unbackedFrames);
-
-                            result.Alerts.push_back(Alert(
-                                Severity::HIGH,
-                                DetectionCategory::CALLSTACK_UNBACKED,
-                                "Potential executable pointers on raw stack (not validated frames)",
-                                detail, 0, te.th32ThreadID
-                            ));
-                            result.DetectionsFound++;
-                        }
-                    }
                 }
 
             } while (Thread32Next(hSnap, &te));

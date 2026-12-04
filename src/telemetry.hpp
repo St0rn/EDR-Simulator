@@ -280,6 +280,7 @@ public:
     static int EvasionPenalty(Severity level, const std::string& category) {
         if (level == Severity::INFO) return 0;
         if (category == "ANTIVIRUS:PE_ANOMALY" && level == Severity::LOW) return 5;
+        if (category == "MODULE:UNSIGNED" && level == Severity::LOW) return 5;
         if (category == "ANTIVIRUS:IOC_MATCH" ||
             category == "ANTIVIRUS:SIGNATURE_MATCH") return 100;
         if (category == "MEMORY:SHELLCODE" ||
@@ -290,19 +291,18 @@ public:
             category == "MODULE:STOMPING" ||
             category == "THREAD:INJECTION" ||
             category == "INTEGRITY:PROCESS_TAMPERING" ||
-            category == "STACK:UNBACKED" ||
             category == "ANTIVIRUS:AMSI_BYPASS_INDICATOR") return 50;
         if (category == "MEMORY:RWX_PAGE" ||
             category == "MEMORY:UNBACKED_EXEC" ||
             category == "THREAD:SUSPICIOUS" ||
             category == "SYSCALL:DIRECT" ||
+            category == "STACK:UNBACKED" ||
             category == "MODULE:SIGNATURE_UNTRUSTED" ||
             category == "ANTIVIRUS:SIGNATURE_UNTRUSTED" ||
             category == "ANTIVIRUS:INJECTION_CAPABILITY" ||
             category == "ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY") return 35;
         if (category == "ANTIVIRUS:PE_ANOMALY" ||
             category == "ANTIVIRUS:EXTENSION_MISMATCH" ||
-            category == "MODULE:UNSIGNED" ||
             category == "MODULE:FILE_MISSING" ||
             category == "BEHAVIOR:SUSPICIOUS" ||
             category.rfind("ANTIDEBUG:", 0) == 0) return 20;

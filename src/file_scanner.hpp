@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
@@ -105,8 +106,13 @@ public:
                 "Extension et contenu incompatibles", path);
         }
 
-        CheckAmsiBypassIndicators(data, result);
-        CheckSuspiciousStrings(data, result);
+        if (pe.Valid) {
+            CheckAmsiBypassIndicators(data, pe, result);
+            CheckSuspiciousStrings(data, pe, result);
+        } else {
+            result.Diagnostics.push_back(
+                "Indicateurs statiques ignores: la structure PE n'est pas exploitable.");
+        }
 
         ++result.ChecksRun;
         const auto signature = CheckModuleSignature(ToWide(path));
@@ -167,8 +173,46 @@ private:
         return best;
     }
 
+    static bool ApiNameMatches(const std::string& actual, const std::string& expected) {
+        const auto candidate = Lower(actual), wanted = Lower(expected);
+        return candidate == wanted || candidate == wanted + "a" || candidate == wanted + "w";
+    }
+
+    static std::optional<size_t> FindImportedApi(const PEInfo& pe,
+                                                 const std::string& name) {
+        for (const auto& imported : pe.Imports) {
+            if (ApiNameMatches(imported.Name, name)) return imported.FileOffset;
+        }
+        return std::nullopt;
+    }
+
+    static std::optional<size_t> FindImportedDll(const PEInfo& pe,
+                                                 const std::string& name) {
+        const auto wanted = Lower(name);
+        for (const auto& imported : pe.Imports) {
+            if (Lower(imported.Dll) == wanted) return imported.DllFileOffset;
+        }
+        return std::nullopt;
+    }
+
+    static bool RequiresImport(const std::string& value) {
+        static const char* names[] = {
+            "VirtualAlloc", "VirtualAllocEx", "VirtualProtect", "VirtualProtectEx",
+            "NtAllocateVirtualMemory", "NtProtectVirtualMemory", "WriteProcessMemory",
+            "NtWriteVirtualMemory", "CreateRemoteThread", "NtCreateThreadEx",
+            "RtlCreateUserThread", "QueueUserAPC", "SetThreadContext", "OpenProcess",
+            "LoadLibrary", "GetProcAddress", "WinHttpOpen", "InternetOpen",
+            "URLDownloadToFile", "CreateService", "MiniDumpWriteDump",
+            "LsaUnprotectMemory", "IsDebuggerPresent", "CheckRemoteDebuggerPresent",
+            "NtQueryInformationProcess"
+        };
+        return std::any_of(std::begin(names), std::end(names), [&](const char* name) {
+            return value == name;
+        });
+    }
+
     static void CheckSuspiciousStrings(const std::vector<uint8_t>& data,
-                                       ModuleResult& result) {
+                                       const PEInfo& pe, ModuleResult& result) {
         ++result.ChecksRun;
         struct StringRule {
             const char* Id;
@@ -219,14 +263,26 @@ private:
         };
         std::map<std::string, size_t> observed;
         for (const auto& rule : rules) {
-            const auto offset = FindTextOffset(data, rule.Value);
+            const std::string value(rule.Value);
+            std::optional<size_t> importedOffset;
+            bool imported = false;
+            if (rule.Category == DetectionCategory::FILE_SUSPICIOUS_DLL) {
+                importedOffset = FindImportedDll(pe, value);
+                imported = true;
+            } else if (RequiresImport(value)) {
+                importedOffset = FindImportedApi(pe, value);
+                imported = true;
+            }
+            const size_t offset = imported ?
+                importedOffset.value_or(std::string::npos) : FindTextOffset(data, value);
             if (offset == std::string::npos) continue;
-            observed.emplace(rule.Value, offset);
+            observed.emplace(value, offset);
             char detail[512];
             snprintf(detail, sizeof(detail),
-                "%s: \"%s\" at file offset 0x%zX (%s). "
+                "%s: %s \"%s\" at file offset 0x%zX (%s). "
                 "Cet indicateur contextuel doit etre corrobore.",
-                rule.Id, rule.Value, offset, rule.Description);
+                rule.Id, imported ? "import" : "string", rule.Value,
+                offset, rule.Description);
             result.Alerts.emplace_back(Severity::INFO,
                 rule.Category, "Indicateur statique sensible observe", detail);
         }
@@ -271,16 +327,23 @@ private:
     }
 
     static void CheckAmsiBypassIndicators(const std::vector<uint8_t>& data,
-                                          ModuleResult& result) {
+                                          const PEInfo& pe, ModuleResult& result) {
         ++result.ChecksRun;
-        const bool reflectionBypass = ContainsText(data, "AmsiUtils") &&
+        const bool reflectionBypass = pe.IsManaged && ContainsText(data, "AmsiUtils") &&
             ContainsText(data, "amsiInitFailed");
         const bool amsiFunction = ContainsText(data, "AmsiScanBuffer") ||
             ContainsText(data, "AmsiOpenSession");
         const bool knownPatch =
             ContainsBytes(data, {0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3}) ||
             ContainsBytes(data, {0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3});
-        if (!reflectionBypass && !(amsiFunction && knownPatch)) return;
+        const bool changesProtection = FindImportedApi(pe, "VirtualProtect").has_value() ||
+            FindImportedApi(pe, "VirtualProtectEx").has_value() ||
+            FindImportedApi(pe, "NtProtectVirtualMemory").has_value();
+        const bool resolvesAmsi = FindImportedApi(pe, "GetProcAddress").has_value() &&
+            (FindImportedApi(pe, "LoadLibrary").has_value() ||
+             FindImportedDll(pe, "amsi.dll").has_value());
+        if (!reflectionBypass &&
+            !(amsiFunction && knownPatch && changesProtection && resolvesAmsi)) return;
 
         result.Alerts.emplace_back(Severity::HIGH,
             DetectionCategory::FILE_AMSI_BYPASS_INDICATOR,
