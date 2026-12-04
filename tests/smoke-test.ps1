@@ -199,6 +199,7 @@ try {
     & $exe $process.Id -m memory -o (Join-Path $scratch 'inexistant\rapport.txt')
     if ($LASTEXITCODE -ne 2) { throw "Code inattendu pour l'echec d'ecriture ($LASTEXITCODE)." }
     Write-Host '[OK] Fichier, IOC, AMSI, PE tronque, PID, comparaison, exports et codes verifies.'
+    $global:LASTEXITCODE = 0
 } finally {
     if ($process) {
         if (-not $process.HasExited) { $process.Kill() }
