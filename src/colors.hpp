@@ -110,9 +110,14 @@ inline void PrintInfo(const char* msg) {
     printf("%s\n", msg);
 }
 
-inline void PrintDetectionSummary(int detections, int checks) {
+inline void PrintDetectionSummary(const char* target, DWORD pid,
+                                  int detections, int checks) {
     PrintColored(Color::White, "\n  DETECTION SUMMARY\n");
-    PrintColored(Color::Yellow, "  Alerts: %d | Heuristic checks attempted: %d\n", detections, checks);
+    PrintColored(Color::DarkCyan, "  Target : ");
+    printf("%s (PID: %lu)\n", target, pid);
+    PrintColored(Color::Yellow,
+        "  Alerts : %d  |  Heuristic checks attempted : %d\n",
+        detections, checks);
 }
 
 inline void PrintProgressBar(const char* label, int current, int total) {

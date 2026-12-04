@@ -50,6 +50,15 @@ try {
     if ($console -notmatch 'Evasion score: 0%') {
         throw 'Score console incoherent avec le JSON.'
     }
+    $summaryConsole = ($console -split 'DETECTION SUMMARY', 2)[1]
+    $summaryTargetCount = [regex]::Matches(
+        $summaryConsole, [regex]::Escape($benign)).Count
+    if (-not $summaryConsole -or $summaryTargetCount -ne 1 -or
+        $summaryConsole -notmatch 'Module\s+:' -or
+        $summaryConsole -notmatch 'Observation\s+:' -or
+        $summaryConsole -notmatch 'Occurrences\s+:') {
+        throw 'Presentation du bilan console incoherente ou chemin cible repete.'
+    }
 
     $signedReport = Join-Path $scratch 'signed-system-file.json'
     & $exe --scan $env:ComSpec -m amsi -o $signedReport
@@ -129,8 +138,11 @@ try {
 
     $textReport = Join-Path $scratch 'file.txt'
     & $exe --scan $benign --rules $rule -m memory,amsi -o $textReport
-    if ($LASTEXITCODE -ne 0 -or
-        (Get-Content -LiteralPath $textReport -Raw) -notmatch 'EVASION SCORE: 0%') {
+    $textContent = Get-Content -LiteralPath $textReport -Raw
+    if ($LASTEXITCODE -ne 0 -or $textContent -notmatch 'EVASION SCORE: 0%' -or
+        ([regex]::Matches($textContent, [regex]::Escape($benign))).Count -ne 1 -or
+        $textContent -notmatch 'Observation\s+:' -or
+        $textContent -notmatch 'Occurrences\s+:') {
         throw 'Score TXT incoherent avec le JSON.'
     }
 

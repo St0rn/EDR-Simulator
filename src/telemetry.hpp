@@ -390,9 +390,9 @@ public:
                 }
 
                 if (!alert.Details.empty()) {
-                    snprintf(buf, sizeof(buf), "      Detail: %s",
-                        alert.Details.c_str());
-                    PrintInfo(buf);
+                    const std::string details = DisplayText(alert.Details, TargetProcess);
+                    const std::string line = "      Detail: " + details;
+                    PrintInfo(line.c_str());
                 }
 
                 if (alert.Address != 0) {
@@ -426,16 +426,62 @@ public:
             }
         }
 
-        PrintDetectionSummary(totalDet, totalChk);
-        PrintSubSection("Bilan deduplique:");
-        for (const auto& item : Summary()) {
-            snprintf(buf, sizeof(buf), "[-%d] [%s] %s | %s | %s | x%u",
-                EvasionPenalty(item), item.Category.c_str(), item.Module.c_str(),
-                item.Target.c_str(), item.Observed.c_str(), item.Occurrences);
-            PrintWarn(buf);
+        PrintDetectionSummary(TargetProcess.c_str(), TargetPID, totalDet, totalChk);
+        const auto summary = Summary();
+        snprintf(buf, sizeof(buf), "Bilan deduplique (%zu observation%s):",
+            summary.size(), summary.size() > 1 ? "s" : "");
+        PrintSubSection(buf);
+        for (const auto& item : summary) {
+            const int penalty = EvasionPenalty(item);
+            const std::string observation = DisplayObservation(item);
+            const Color headingColor = penalty >= 50 ? Color::Red :
+                penalty > 0 ? Color::Yellow : Color::Cyan;
+            char firstSeen[32] = {}, lastSeen[32] = {};
+            FormatSummaryTime(item.FirstSeen, firstSeen, sizeof(firstSeen));
+            FormatSummaryTime(item.LastSeen, lastSeen, sizeof(lastSeen));
+
+            PrintColored(headingColor, "\n    ┌─ [EVASION -%d] [%s]\n",
+                penalty, item.Category.c_str());
+            PrintColored(Color::DarkCyan, "    │  Module       : ");
+            printf("%s\n", item.Module.c_str());
+            PrintColored(Color::DarkCyan, "    │  Observation  : ");
+            printf("%s\n", observation.c_str());
+            PrintColored(Color::DarkCyan, "    └─ Occurrences  : ");
+            printf("%u  |  First: %s  |  Last: %s\n",
+                item.Occurrences, firstSeen, lastSeen);
         }
-        if (EvasionScore() < 0) PrintInfo("Evasion score: indisponible");
-        else { snprintf(buf, sizeof(buf), "Evasion score: %d%%", EvasionScore()); PrintInfo(buf); }
+        printf("\n");
+        if (EvasionScore() < 0) {
+            PrintInfo("Evasion score: indisponible");
+        } else {
+            const int score = EvasionScore();
+            const Color scoreColor = score >= 75 ? Color::Green :
+                score >= 40 ? Color::Yellow : Color::Red;
+            PrintColored(scoreColor, "    Evasion score: %d%%\n", score);
+        }
+    }
+
+    static void FormatSummaryTime(time_t value, char* buffer, size_t size) {
+        struct tm local = {};
+        if (localtime_s(&local, &value) != 0 ||
+            strftime(buffer, size, "%Y-%m-%d %H:%M:%S", &local) == 0) {
+            snprintf(buffer, size, "indisponible");
+        }
+    }
+
+    static std::string DisplayObservation(const SummaryItem& item) {
+        return DisplayText(item.Observed, item.Target);
+    }
+
+    static std::string DisplayText(const std::string& text, const std::string& target) {
+        std::string display = text;
+        if (target.empty()) return display;
+        size_t position = 0;
+        while ((position = display.find(target, position)) != std::string::npos) {
+            display.replace(position, target.size(), "[target]");
+            position += 8;
+        }
+        return display;
     }
 
     static std::string EscapeJSON(const std::string& input) {
@@ -554,8 +600,10 @@ public:
                 fprintf(f, "  [EVASION -%d] [%s] %s\n",
                     EvasionPenalty(alert.Level, category), category.c_str(),
                     alert.Description.c_str());
-                if (!alert.Details.empty())
-                    fprintf(f, "    Detail: %s\n", alert.Details.c_str());
+                if (!alert.Details.empty()) {
+                    const std::string details = DisplayText(alert.Details, TargetProcess);
+                    fprintf(f, "    Detail: %s\n", details.c_str());
+                }
                 if (alert.Address)
                     fprintf(f, "    Address: 0x%llX\n", (unsigned long long)alert.Address);
             }
@@ -564,16 +612,25 @@ public:
 
         int totalDet = TotalDetections();
         int totalChk = TotalChecks();
-        fprintf(f, "SUMMARY: %d alerts, %d heuristic checks attempted\n", totalDet, totalChk);
+        fprintf(f, "DETECTION SUMMARY\n");
+        fprintf(f, "-----------------\n");
+        fprintf(f, "Alerts: %d | Heuristic checks attempted: %d\n", totalDet, totalChk);
         fprintf(f, "EVASION SCORE: ");
         if (EvasionScore() < 0) fprintf(f, "indisponible\n");
         else fprintf(f, "%d%%\n", EvasionScore());
-        fprintf(f, "DEDUPLICATED DETECTIONS\n");
-        for (const auto& item : Summary()) {
-            fprintf(f, "  [-%d] [%s] Module=%s Target=%s Observed=%s Occurrences=%u First=%lld Last=%lld\n",
-                EvasionPenalty(item), item.Category.c_str(), item.Module.c_str(),
-                item.Target.c_str(), item.Observed.c_str(), item.Occurrences,
-                static_cast<long long>(item.FirstSeen), static_cast<long long>(item.LastSeen));
+        const auto summary = Summary();
+        fprintf(f, "\nDEDUPLICATED DETECTIONS (%zu)\n", summary.size());
+        for (const auto& item : summary) {
+            const std::string observation = DisplayObservation(item);
+            char firstSeen[32] = {}, lastSeen[32] = {};
+            FormatSummaryTime(item.FirstSeen, firstSeen, sizeof(firstSeen));
+            FormatSummaryTime(item.LastSeen, lastSeen, sizeof(lastSeen));
+            fprintf(f, "\n  [EVASION -%d] [%s]\n",
+                EvasionPenalty(item), item.Category.c_str());
+            fprintf(f, "    Module      : %s\n", item.Module.c_str());
+            fprintf(f, "    Observation : %s\n", observation.c_str());
+            fprintf(f, "    Occurrences : %u | First: %s | Last: %s\n",
+                item.Occurrences, firstSeen, lastSeen);
         }
 
         const bool writeSucceeded = ferror(f) == 0;
