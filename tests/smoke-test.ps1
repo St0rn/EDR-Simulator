@@ -15,6 +15,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) "edr-smoke-$([Guid]::NewGuid())"
 [void][IO.Directory]::CreateDirectory($scratch)
 $process = $null
 $process2 = $null
+$process3 = $null
 try {
     $benign = Join-Path $scratch 'benign.exe'
     Copy-Item -LiteralPath $exe -Destination $benign
@@ -131,6 +132,43 @@ internal static class Program {
     if ($amsiJson.summary.deduplicated_alerts.category -notcontains
             'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
         throw 'Indicateur AMSI gere confirme absent.'
+    }
+
+    # A controlled private RWX region contains a complete canonical x64 syscall
+    # stub. This validates SYSC-002/SYSC-005 without executing the stub.
+    $syscallSource = Join-Path $scratch 'syscall-fixture.cs'
+    $syscallFixture = Join-Path $scratch 'syscall-fixture.exe'
+    Set-Content -LiteralPath $syscallSource -Encoding ASCII -Value @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+internal static class Program {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size,
+        uint allocationType, uint protection);
+    public static int Main() {
+        byte[] stub = { 0x4c, 0x8b, 0xd1, 0xb8, 0x18, 0, 0, 0,
+                        0x0f, 0x05, 0xc3 };
+        IntPtr memory = VirtualAlloc(IntPtr.Zero, (UIntPtr)4096, 0x3000, 0x40);
+        if (memory == IntPtr.Zero) return 2;
+        Marshal.Copy(stub, 0, memory, stub.Length);
+        Thread.Sleep(15000);
+        return 0;
+    }
+}
+'@
+    & $csc /nologo /platform:x64 /target:exe "/out:$syscallFixture" $syscallSource
+    if ($LASTEXITCODE -ne 0) { throw 'Compilation du fixture syscall impossible.' }
+    $process3 = Start-Process -FilePath $syscallFixture -PassThru
+    Start-Sleep -Milliseconds 500
+    $syscallReport = Join-Path $scratch 'syscall.json'
+    & $exe $process3.Id -m memory,syscall -o $syscallReport
+    if ($LASTEXITCODE -ne 0) { throw 'Scan du fixture syscall en echec.' }
+    $syscallJson = Get-Content -LiteralPath $syscallReport -Raw | ConvertFrom-Json
+    $syscallObservation = ($syscallJson.summary.deduplicated_alerts.observed -join ' ')
+    if ($syscallJson.summary.deduplicated_alerts.category -notcontains 'SYSCALL:STUB' -or
+        $syscallObservation -notmatch 'SYSC-005/SYSC-002') {
+        throw 'Detection SYSC-002/SYSC-005 absente.'
     }
 
     $fileComparison = Join-Path $scratch 'compare-files.json'
@@ -264,6 +302,10 @@ internal static class Program {
     if ($process2) {
         if (-not $process2.HasExited) { $process2.Kill() }
         $process2.Dispose()
+    }
+    if ($process3) {
+        if (-not $process3.HasExited) { $process3.Kill() }
+        $process3.Dispose()
     }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }

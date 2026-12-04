@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winevt.h>
 #include <chrono>
+#include <cctype>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,6 +19,9 @@ public:
         ModuleResult result("Sysmon Audit");
         const auto start = std::chrono::steady_clock::now();
         QueryEvents(process, pid, result);
+        result.Diagnostics.push_back(
+            "INJ-002/003/006/007/008/009 require allocation, memory-write, APC, "
+            "thread-context or section-map telemetry not exposed by Sysmon 7/8/10/25.");
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         return result;
@@ -153,16 +157,34 @@ private:
                     "Sysmon a rapproche une image chargee du processus cible", detail);
                 break;
             case 8:
+                if (const auto source = EventField(record, L"SourceImage"); !source.empty())
+                    detail += ", source " + source;
+                if (const auto start = EventField(record, L"StartAddress"); !start.empty())
+                    detail += ", start " + start;
                 result.Alerts.emplace_back(Severity::MEDIUM, DetectionCategory::THREAD_INJECTION,
-                    "Sysmon recorded thread creation in the target process", detail);
+                    "INJ-004: Sysmon recorded a remote thread in the target process",
+                    "INJ-004: " + detail);
                 break;
-            case 10:
-                result.Alerts.emplace_back(Severity::INFO, DetectionCategory::PROCESS_ACCESS_EVENT,
-                    "Sysmon recorded access to the target process", detail);
+            case 10: {
+                const auto source = EventField(record, L"SourceImage");
+                const auto granted = EventField(record, L"GrantedAccess");
+                if (!source.empty()) detail += ", source " + source;
+                if (!granted.empty()) detail += ", granted access " + granted;
+                std::string lowered = granted;
+                for (auto& character : lowered)
+                    character = static_cast<char>(tolower(static_cast<unsigned char>(character)));
+                const bool allAccess = lowered == "0x1fffff" || lowered == "0x1f0fff";
+                result.Alerts.emplace_back(allAccess ? Severity::MEDIUM : Severity::INFO,
+                    DetectionCategory::PROCESS_ACCESS_EVENT,
+                    allAccess ? "INJ-001: another process received full access to the target" :
+                        "Sysmon recorded access to the target process",
+                    std::string(allAccess ? "INJ-001: " : "") + detail);
                 break;
+            }
             case 25:
                 result.Alerts.emplace_back(Severity::HIGH, DetectionCategory::PROCESS_TAMPERING,
-                    "Sysmon reported a process image modification", detail);
+                    "INJ-010: Sysmon reported process image tampering",
+                    "INJ-010: " + detail);
                 break;
             default:
                 return;

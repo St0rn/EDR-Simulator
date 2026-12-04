@@ -203,7 +203,7 @@ private:
             "RtlCreateUserThread", "QueueUserAPC", "SetThreadContext", "OpenProcess",
             "LoadLibrary", "GetProcAddress", "WinHttpOpen", "InternetOpen",
             "URLDownloadToFile", "CreateService", "MiniDumpWriteDump",
-            "LsaUnprotectMemory"
+            "LsaUnprotectMemory", "BCryptDecrypt", "CryptDecrypt"
         };
         return std::any_of(std::begin(names), std::end(names), [&](const char* name) {
             return value == name;
@@ -254,6 +254,8 @@ private:
             {"STR-005", "MiniDumpWriteDump", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Creation d'un minidump"},
             {"STR-005", "LsaUnprotectMemory", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Dechiffrement de secrets LSA"},
             {"STR-005", "sekurlsa", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Marqueur de collecte d'identifiants"},
+            {"STR-007", "BCryptDecrypt", DetectionCategory::FILE_SUSPICIOUS_API, "API de dechiffrement CNG"},
+            {"STR-007", "CryptDecrypt", DetectionCategory::FILE_SUSPICIOUS_API, "API de dechiffrement CryptoAPI"},
             {"STR-006", "VMware", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Marqueur de machine virtuelle"},
             {"STR-006", "VirtualBox", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Marqueur de machine virtuelle"}
         };

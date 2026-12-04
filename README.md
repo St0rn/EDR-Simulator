@@ -320,6 +320,27 @@ Ces couleurs expliquent le barème ; le rapport conserve le champ historique `se
 
 ETW surveille notamment `EtwEventWrite`, `EtwEventRegister`, `NtTraceEvent` et `NtTraceControl`. AMSI surveille `AmsiScanBuffer`, `AmsiOpenSession` et `AmsiScanString`. / ETW watches these routines; AMSI watches these scan and session entry points.
 
+#### Profils avancés et disponibilité / Advanced profiles and availability
+
+Le simulateur distingue un **constat observé** d’une capacité qui nécessiterait un capteur temps réel. Un contrôle non observable pendant un scan instantané produit un diagnostic `unavailable`, jamais une alerte inventée. / The simulator separates an **observed fact** from a capability requiring a real-time sensor. A check that cannot be observed during a point-in-time scan produces an `unavailable` diagnostic, never a fabricated alert.
+
+| Famille | IDs actifs / Active IDs | Source et niveau de preuve / Source and evidence |
+|---|---|---|
+| AMSI | `AMSI-001`, `AMSI-002` | Comparaison des prologues mémoire avec `amsi.dll` sur disque ; alerte uniquement pour un patch/hook reconnu / memory-versus-disk prologue comparison; alerts only on a recognized patch/hook |
+| AMSI | `AMSI-004` | Séquence exacte `B8 57 00 07 80 C3` à l’entrée d’une fonction AMSI / exact sequence at an AMSI function entry |
+| AMSI | `AMSI-006` | Registre de débogage d’un thread pointant exactement sur une fonction AMSI / thread debug register points exactly at an AMSI function |
+| Hooks | `HOOK-001` | Prologues NTDLL et comparaison complète de `.text` avec l’image disque ; les écarts non reconnus restent des diagnostics / NTDLL prologues and full `.text` disk comparison; unknown differences remain diagnostics |
+| Syscalls | `SYSC-001` | Opcode `0F 05` en mémoire privée exécutable, observation contextuelle sans pénalité / raw opcode in private executable memory, contextual and zero-penalty |
+| Syscalls | `SYSC-002`, `SYSC-005` | Stub x64 canonique complet hors NTDLL/Win32u ; `SYSC-002` précise que la région est RWX / complete canonical x64 stub outside NTDLL/Win32u; `SYSC-002` marks an RWX region |
+| Injection | `INJ-001` | Sysmon 10 avec masque `PROCESS_ALL_ACCESS` vers la cible / Sysmon 10 with a full-access mask to the target |
+| Injection | `INJ-004` | Sysmon 8, création de thread interprocessus / Sysmon 8 cross-process thread creation |
+| Injection | `INJ-005`, `SYSC-006` | Adresse de départ de thread dans une région privée exécutable sans fichier / thread start in file-unbacked private executable memory |
+| Injection | `INJ-010` | Sysmon 25, altération d’image de processus / Sysmon 25 process-image tampering |
+| Mémoire | `MEM-ENT-001` | Entropie ≥ 7,50 sur au moins 4 Kio de mémoire privée exécutable ; signal heuristique à corroborer / entropy ≥ 7.50 over at least 4 KiB of private executable memory; heuristic requiring corroboration |
+| Crypto | `STR-007` | Import PE confirmé de `BCryptDecrypt` ou `CryptDecrypt`, contexte uniquement / confirmed PE import, context only |
+
+`AMSI-003`, `AMSI-005`, `HOOK-002` à `HOOK-006`, `SYSC-004` et les étapes `INJ-002/003/006/007/008/009` exigent une collecte ETW/kernel ou une instrumentation des appels pendant leur exécution. Le mode snapshot les signale donc comme indisponibles lorsqu’il ne possède pas cette provenance. `SYSC-003` n’est pas déclenché par un entier isolé : un SSN n’est accepté qu’au sein d’un stub décodé. Les profils de beacon/sommeil demandent plusieurs échantillons et s’appliquent au suivi continu, pas à une photographie unique. / These checks require ETW/kernel collection or call instrumentation while execution occurs. Snapshot mode therefore reports them unavailable when that provenance is absent. An isolated integer never triggers `SYSC-003`; an SSN is accepted only inside a decoded stub. Sleep/beacon profiles require several samples and do not apply to a single snapshot.
+
 ### Antivirus statique / Static antivirus
 
 | | Catégorie / Category | Signal FR / EN | Points |

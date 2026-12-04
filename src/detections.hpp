@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <cmath>
 #include <memory>
 
 #include "telemetry.hpp"
@@ -99,6 +100,19 @@ inline const char* RecognizeCodePatch(const uint8_t* bytes, size_t size) {
     return nullptr;
 }
 
+inline double ShannonEntropy(const uint8_t* bytes, size_t size) {
+    if (!bytes || size == 0) return 0.0;
+    size_t counts[256] = {};
+    for (size_t i = 0; i < size; ++i) ++counts[bytes[i]];
+    double entropy = 0.0;
+    for (const auto count : counts) {
+        if (!count) continue;
+        const double probability = static_cast<double>(count) / size;
+        entropy -= probability * std::log2(probability);
+    }
+    return entropy;
+}
+
 // ============================================================================
 // Shellcode signature patterns for memory scanning
 // ============================================================================
@@ -130,6 +144,7 @@ public:
         std::set<uint64_t> classifiedRegions;
 
         ScanShellcodeSignatures(hProcess, classifiedRegions, result);
+        ScanHighEntropyExecutable(hProcess, classifiedRegions, result);
         ScanRWXPages(hProcess, classifiedRegions, result);
         ScanUnbackedExecutable(hProcess, classifiedRegions, result);
 
@@ -139,6 +154,44 @@ public:
     }
 
 private:
+    void ScanHighEntropyExecutable(HANDLE hProcess,
+                                   const std::set<uint64_t>& classifiedRegions,
+                                   ModuleResult& result) {
+        ++result.ChecksRun;
+        MEMORY_BASIC_INFORMATION mbi = {};
+        uint8_t* address = nullptr;
+        while (VirtualQueryEx(hProcess, address, &mbi, sizeof(mbi))) {
+            const auto base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+            if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                IsExecutableProtection(mbi.Protect) &&
+                classifiedRegions.count(base) == 0) {
+                const size_t sampleSize = (std::min)(static_cast<size_t>(mbi.RegionSize),
+                    static_cast<size_t>(64 * 1024));
+                if (sampleSize >= 4096) {
+                    std::vector<uint8_t> sample(sampleSize);
+                    SIZE_T bytesRead = 0;
+                    if (ReadProcessMemory(hProcess, mbi.BaseAddress, sample.data(),
+                            sample.size(), &bytesRead) && bytesRead >= 4096) {
+                        const double entropy = ShannonEntropy(sample.data(), bytesRead);
+                        if (entropy >= 7.50) {
+                            char detail[320];
+                            snprintf(detail, sizeof(detail),
+                                "MEM-ENT-001: private executable region 0x%p has entropy "
+                                "%.2f/8.00 over %zu bytes; encryption/packing is possible "
+                                "but requires behavioral corroboration",
+                                mbi.BaseAddress, entropy, static_cast<size_t>(bytesRead));
+                            result.Alerts.emplace_back(Severity::MEDIUM,
+                                DetectionCategory::ENCRYPTION_PAYLOAD,
+                                "High-entropy private executable memory", detail, base);
+                            ++result.DetectionsFound;
+                        }
+                    }
+                }
+            }
+            address = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+        }
+    }
+
     void ScanRWXPages(HANDLE hProcess, std::set<uint64_t>& classifiedRegions,
                       ModuleResult& result) {
         result.ChecksRun++;
@@ -446,7 +499,7 @@ public:
                 }
 
                 snprintf(detail, sizeof(detail),
-                    "%s patched! Disk: [%s] Memory: [%s]",
+                    "HOOK-001: %s patched; disk: [%s] memory: [%s]",
                     criticalFuncs[i], diskHex, memHex);
 
                 char hookDetail[768];
@@ -491,6 +544,10 @@ public:
                 "NTDLL .text differs from the disk reference: ") + detail +
                 ". Only recognized function-entry patches are alerted.");
         }
+
+        result.Diagnostics.push_back(
+            "HOOK-002..HOOK-006 require real-time file, protection, write and object-manager "
+            "telemetry; this snapshot scan does not fabricate those events.");
 
         auto end = std::chrono::high_resolution_clock::now();
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
@@ -595,7 +652,7 @@ private:
             }
 
             snprintf(detail, sizeof(detail),
-                "%s patched: %s | Disk: [%s] Mem: [%s]",
+                "ETW-INT-001: %s patched: %s | disk: [%s] memory: [%s]",
                 funcName, patchType, diskHex, memHex);
 
             result.Alerts.push_back(Alert(
@@ -650,10 +707,14 @@ public:
         CheckAmsiFunction(hProcess, hAmsi, "AmsiScanBuffer", result);
         CheckAmsiFunction(hProcess, hAmsi, "AmsiOpenSession", result);
         CheckAmsiFunction(hProcess, hAmsi, "AmsiScanString", result);
+        CheckAmsiHardwareBreakpoints(hProcess, hAmsi, result);
 
         result.Diagnostics.push_back(
             "AMSI mutable .data is not compared: runtime state is not a reliable "
             "AmsiInitFailed indicator.");
+        result.Diagnostics.push_back(
+            "AMSI-003 and AMSI-005 require real-time page-protection and load/write "
+            "timing telemetry; they are unavailable in a snapshot scan.");
 
         auto end = std::chrono::high_resolution_clock::now();
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
@@ -661,6 +722,12 @@ public:
     }
 
 private:
+    static const char* AmsiIntegrityId(const char* functionName) {
+        if (strcmp(functionName, "AmsiScanBuffer") == 0) return "AMSI-001";
+        if (strcmp(functionName, "AmsiOpenSession") == 0) return "AMSI-002";
+        return "AMSI integrity";
+    }
+
     void CheckAmsiFunction(HANDLE hProcess, HMODULE hAmsi,
                            const char* funcName, ModuleResult& result) {
         result.ChecksRun++;
@@ -704,8 +771,13 @@ private:
                 snprintf(memHex + b*3, 4, "%02X ", memBytes[b]);
             }
 
+            const uint8_t forcedInvalidArg[] = {0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3};
+            const bool knownPatch = memcmp(memBytes, forcedInvalidArg,
+                sizeof(forcedInvalidArg)) == 0;
             snprintf(detail, sizeof(detail),
-                "%s patch: %s | Bytes: [%s]", funcName, patchType, memHex);
+                "%s%s: %s patch: %s | bytes: [%s]",
+                AmsiIntegrityId(funcName), knownPatch ? "/AMSI-004" : "",
+                funcName, patchType, memHex);
 
             result.Alerts.push_back(Alert(
                 Severity::CRITICAL,
@@ -716,6 +788,69 @@ private:
             ));
             result.DetectionsFound++;
         }
+    }
+
+    void CheckAmsiHardwareBreakpoints(HANDLE hProcess, HMODULE hAmsi,
+                                      ModuleResult& result) {
+        char systemDirectory[MAX_PATH] = {};
+        if (!GetSystemDirectoryA(systemDirectory, MAX_PATH)) return;
+        const auto diskBytes = ReadFileBytes(std::string(systemDirectory) + "\\amsi.dll");
+        if (diskBytes.empty()) return;
+        const auto pe = ParsePE(diskBytes.data(), diskBytes.size());
+        if (!pe.Valid) return;
+
+        std::vector<uint64_t> protectedAddresses;
+        for (const char* name : {"AmsiScanBuffer", "AmsiOpenSession", "AmsiScanString"}) {
+            if (const auto* function = FindExport(pe, name)) {
+                protectedAddresses.push_back(reinterpret_cast<uint64_t>(hAmsi) + function->RVA);
+            }
+        }
+        if (protectedAddresses.empty()) return;
+
+        ++result.ChecksRun;
+        const DWORD pid = GetProcessId(hProcess);
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return;
+        THREADENTRY32 threadEntry = {};
+        threadEntry.dwSize = sizeof(threadEntry);
+        if (Thread32First(snapshot, &threadEntry)) {
+            do {
+                if (threadEntry.th32OwnerProcessID != pid) continue;
+                if (pid == GetCurrentProcessId() &&
+                    threadEntry.th32ThreadID == GetCurrentThreadId()) continue;
+                HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME,
+                    FALSE, threadEntry.th32ThreadID);
+                if (!thread) continue;
+                if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+                    CloseHandle(thread);
+                    continue;
+                }
+                CONTEXT context = {};
+                context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (GetThreadContext(thread, &context)) {
+                    const uint64_t registers[] = {context.Dr0, context.Dr1,
+                        context.Dr2, context.Dr3};
+                    for (const auto breakpoint : registers) {
+                        if (!breakpoint || std::find(protectedAddresses.begin(),
+                                protectedAddresses.end(), breakpoint) ==
+                                protectedAddresses.end()) continue;
+                        char detail[256];
+                        snprintf(detail, sizeof(detail),
+                            "AMSI-006: thread %lu has a hardware breakpoint on AMSI "
+                            "function address 0x%llX", threadEntry.th32ThreadID,
+                            static_cast<unsigned long long>(breakpoint));
+                        result.Alerts.emplace_back(Severity::HIGH,
+                            DetectionCategory::AMSI_PATCH,
+                            "Hardware breakpoint targets an AMSI function", detail,
+                            breakpoint, threadEntry.th32ThreadID);
+                        ++result.DetectionsFound;
+                    }
+                }
+                ResumeThread(thread);
+                CloseHandle(thread);
+            } while (Thread32Next(snapshot, &threadEntry));
+        }
+        CloseHandle(snapshot);
     }
 
 };
@@ -768,7 +903,7 @@ public:
                         if (IsPrivateExecutableAddress(hProcess, addr, &memory)) {
                             char detail[256];
                             snprintf(detail, sizeof(detail),
-                                "Thread %lu start address 0x%llX is in private executable "
+                                "INJ-005/SYSC-006: thread %lu start address 0x%llX is in private executable "
                                 "memory (allocation 0x%p, protection 0x%lX)",
                                 te.th32ThreadID, (unsigned long long)addr,
                                 memory.AllocationBase, memory.Protect);
@@ -1072,7 +1207,12 @@ public:
                 SIZE_T bytesRead;
                 if (ReadProcessMemory(hProcess, mbi.BaseAddress,
                     buffer.data(), scanSize, &bytesRead)) {
-
+                    size_t rawSyscalls = 0;
+                    for (size_t cursor = 0; cursor + 1 < bytesRead; ++cursor) {
+                        if (buffer[cursor] == 0x0f && buffer[cursor + 1] == 0x05)
+                            ++rawSyscalls;
+                    }
+                    bool canonicalStubFound = false;
                     for (size_t j = 0; j + 10 < bytesRead; ++j) {
                         // Validate a complete x64 stub instead of flagging every
                         // incidental 0F 05 byte pair in executable code.
@@ -1093,9 +1233,15 @@ public:
                         }
                         if (syscallOffset == std::string::npos) continue;
 
+                        canonicalStubFound = true;
+
                         char detail[320];
                         snprintf(detail, sizeof(detail),
-                            "Canonical x64 syscall stub at 0x%llX (SSN 0x%X, region: %s)",
+                            "SYSC-005%s: canonical x64 syscall stub at 0x%llX "
+                            "(SSN 0x%X, region: %s)",
+                            (mbi.Type == MEM_PRIVATE &&
+                             (mbi.Protect & 0xff) == PAGE_EXECUTE_READWRITE) ?
+                                "/SYSC-002" : "",
                             (unsigned long long)(regionBase + j), serviceNumber,
                             modStr.empty() ? "private/unbacked" : modStr.c_str());
                         result.Alerts.push_back(Alert(
@@ -1106,10 +1252,30 @@ public:
                         j = syscallOffset + 2;
                         if (result.DetectionsFound >= 10) break;
                     }
+                    if (rawSyscalls > 0 && !canonicalStubFound &&
+                        mbi.Type == MEM_PRIVATE) {
+                        char detail[320];
+                        snprintf(detail, sizeof(detail),
+                            "SYSC-001: %zu raw syscall instruction%s in private "
+                            "executable memory at 0x%llX; no canonical stub was "
+                            "confirmed, so this remains contextual",
+                            rawSyscalls, rawSyscalls > 1 ? "s" : "",
+                            static_cast<unsigned long long>(regionBase));
+                        result.Alerts.emplace_back(Severity::INFO,
+                            DetectionCategory::SYSCALL_DIRECT,
+                            "Raw syscall opcode outside ntdll requires corroboration",
+                            detail, regionBase);
+                        ++result.DetectionsFound;
+                    }
                 }
             }
             addr = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
         }
+
+        result.Diagnostics.push_back(
+            "SYSC-003 is not inferred from isolated integers: hardcoded values are not "
+            "reliable SSNs without a decoded syscall stub. SYSC-004 requires a real stack "
+            "unwind at syscall time. SYSC-006 is covered by the thread analyzer as INJ-005.");
 
         auto end = std::chrono::high_resolution_clock::now();
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
