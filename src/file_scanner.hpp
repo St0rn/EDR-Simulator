@@ -203,8 +203,7 @@ private:
             "RtlCreateUserThread", "QueueUserAPC", "SetThreadContext", "OpenProcess",
             "LoadLibrary", "GetProcAddress", "WinHttpOpen", "InternetOpen",
             "URLDownloadToFile", "CreateService", "MiniDumpWriteDump",
-            "LsaUnprotectMemory", "IsDebuggerPresent", "CheckRemoteDebuggerPresent",
-            "NtQueryInformationProcess"
+            "LsaUnprotectMemory"
         };
         return std::any_of(std::begin(names), std::end(names), [&](const char* name) {
             return value == name;
@@ -255,9 +254,6 @@ private:
             {"STR-005", "MiniDumpWriteDump", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Creation d'un minidump"},
             {"STR-005", "LsaUnprotectMemory", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Dechiffrement de secrets LSA"},
             {"STR-005", "sekurlsa", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Marqueur de collecte d'identifiants"},
-            {"STR-006", "IsDebuggerPresent", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Detection de debogueur"},
-            {"STR-006", "CheckRemoteDebuggerPresent", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Detection de debogueur distant"},
-            {"STR-006", "NtQueryInformationProcess", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Interrogation native du processus"},
             {"STR-006", "VMware", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Marqueur de machine virtuelle"},
             {"STR-006", "VirtualBox", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Marqueur de machine virtuelle"}
         };
