@@ -104,6 +104,8 @@ public:
                 "Extension et contenu incompatibles", path);
         }
 
+        CheckAmsiBypassIndicators(data, result);
+
         ++result.ChecksRun;
         const auto signature = CheckModuleSignature(ToWide(path));
         if (signature.Verdict == SignatureVerdict::Untrusted) {
@@ -125,6 +127,40 @@ public:
     }
 
 private:
+    static bool ContainsBytes(const std::vector<uint8_t>& data,
+                              const std::vector<uint8_t>& pattern) {
+        return !pattern.empty() &&
+            std::search(data.begin(), data.end(), pattern.begin(), pattern.end()) != data.end();
+    }
+
+    static bool ContainsText(const std::vector<uint8_t>& data, const std::string& text) {
+        const std::vector<uint8_t> ascii(text.begin(), text.end());
+        if (ContainsBytes(data, ascii)) return true;
+        std::vector<uint8_t> utf16;
+        utf16.reserve(text.size() * 2);
+        for (unsigned char c : text) { utf16.push_back(c); utf16.push_back(0); }
+        return ContainsBytes(data, utf16);
+    }
+
+    static void CheckAmsiBypassIndicators(const std::vector<uint8_t>& data,
+                                          ModuleResult& result) {
+        ++result.ChecksRun;
+        const bool reflectionBypass = ContainsText(data, "AmsiUtils") &&
+            ContainsText(data, "amsiInitFailed");
+        const bool amsiFunction = ContainsText(data, "AmsiScanBuffer") ||
+            ContainsText(data, "AmsiOpenSession");
+        const bool knownPatch =
+            ContainsBytes(data, {0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3}) ||
+            ContainsBytes(data, {0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3});
+        if (!reflectionBypass && !(amsiFunction && knownPatch)) return;
+
+        result.Alerts.emplace_back(Severity::HIGH,
+            DetectionCategory::FILE_AMSI_BYPASS_INDICATOR,
+            "Indicateurs statiques de contournement AMSI",
+            reflectionBypass ? "AmsiUtils + amsiInitFailed" :
+                "Fonction AMSI + sequence de patch connue");
+    }
+
     static bool DecodeHex(const std::string& text, std::vector<uint8_t>& bytes) {
         if (text.empty() || text.size() % 2) return false;
         auto value = [](char c) -> int {

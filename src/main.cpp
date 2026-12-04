@@ -7,9 +7,11 @@
 #endif
 
 #include <windows.h>
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -118,6 +120,39 @@ static bool ResolveProcessTarget(const std::string& target, DWORD& targetPid,
     processName = target;
     targetPid = EDR::FindProcessByName(target);
     return targetPid != 0;
+}
+
+static EDR::ModuleResult MonitorAmsiDuringStartup(HANDLE process, int windowMs) {
+    EDR::ModuleResult combined("AMSI Startup Monitor");
+    const auto started = std::chrono::steady_clock::now();
+    bool amsiLoaded = false;
+    while (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+        EDR::AmsiMonitor monitor;
+        auto sample = monitor.Check(process);
+        if (sample.ChecksRun > 1) amsiLoaded = true;
+        combined.ChecksRun += sample.ChecksRun;
+        combined.ScanTimeMs += sample.ScanTimeMs;
+        combined.Alerts.insert(combined.Alerts.end(),
+            sample.Alerts.begin(), sample.Alerts.end());
+        for (const auto& diagnostic : sample.Diagnostics) {
+            if (std::find(combined.Diagnostics.begin(), combined.Diagnostics.end(), diagnostic) ==
+                    combined.Diagnostics.end()) {
+                combined.Diagnostics.push_back(diagnostic);
+            }
+        }
+        if (!combined.Alerts.empty()) break;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        if (elapsed >= windowMs) break;
+        Sleep(2);
+    }
+    combined.DetectionsFound = static_cast<int>(combined.Alerts.size());
+    if (combined.ChecksRun > 0 && combined.Alerts.empty()) {
+        combined.Diagnostics.push_back(amsiLoaded
+            ? "amsi.dll observe sans patch pendant la fenetre de demarrage."
+            : "amsi.dll non observe pendant la fenetre de demarrage.");
+    }
+    return combined;
 }
 
 int main(int argc, char* argv[]) {
@@ -256,6 +291,7 @@ int main(int argc, char* argv[]) {
 
     PROCESS_INFORMATION launched = {};
     EDR::ModuleResult staticResult;
+    EDR::ModuleResult startupAmsi;
     if (fileMode) {
         char absolutePath[32768] = {};
         const DWORD absoluteLength = GetFullPathNameA(target.c_str(),
@@ -314,7 +350,9 @@ int main(int argc, char* argv[]) {
         targetPid = launched.dwProcessId;
         processName = target;
         ResumeThread(launched.hThread);
-        Sleep(50);
+        if (config.EnableAmsiMonitor) {
+            startupAmsi = MonitorAmsiDuringStartup(launched.hProcess, 1000);
+        }
     } else {
         if (!ResolveProcessTarget(target, targetPid, processName)) {
             EDR::PrintColored(EDR::Color::Red,
@@ -371,10 +409,22 @@ int main(int argc, char* argv[]) {
         auto report = engine.RunScan(targetPid, processName);
         if (fileMode) {
             if (report.Status == EDR::ScanStatus::TargetExited) {
-                staticResult.Diagnostics.push_back(
-                    "Le processus s’est termine avant les controles dynamiques.");
-                report.Status = EDR::ScanStatus::Completed;
-                report.Win32Error = ERROR_SUCCESS;
+                if (startupAmsi.ChecksRun > 0) {
+                    report.Status = EDR::ScanStatus::Completed;
+                    report.Win32Error = ERROR_SUCCESS;
+                } else {
+                    staticResult.Diagnostics.push_back(
+                        "Le processus s’est termine avant tout controle dynamique exploitable.");
+                }
+            }
+            if (startupAmsi.ChecksRun > 0) {
+                if (!startupAmsi.Alerts.empty()) {
+                    report.ModuleResults.erase(std::remove_if(report.ModuleResults.begin(),
+                        report.ModuleResults.end(), [](const EDR::ModuleResult& module) {
+                            return module.ModuleName == "AMSI Monitor";
+                        }), report.ModuleResults.end());
+                }
+                report.ModuleResults.insert(report.ModuleResults.begin(), startupAmsi);
             }
             report.ModuleResults.insert(report.ModuleResults.begin(), staticResult);
         }

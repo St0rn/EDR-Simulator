@@ -34,7 +34,7 @@ En cas d’erreur SDK, `DIAGNOSTIC-SDK.md` contient la vérification des en-têt
 
 ## Lancer un scan
 
-Le scan de fichier effectue d’abord les contrôles statiques en lecture seule, lance ensuite le fichier, inspecte le processus et termine celui-ci s’il est encore actif. Cette commande exécute donc réellement la cible : utilise uniquement un fichier dont l’exécution est autorisée dans un environnement adapté. Le fichier n’est pas modifié.
+Le scan de fichier effectue d’abord les contrôles statiques en lecture seule, lance ensuite le fichier, surveille AMSI immédiatement pendant une fenêtre maximale d’une seconde, inspecte le processus et termine celui-ci s’il est encore actif. Cette surveillance précoce évite de perdre les altérations AMSI des exécutables qui se ferment avant le scan complet. Cette commande exécute donc réellement la cible : utilise uniquement un fichier dont l’exécution est autorisée dans un environnement adapté. Le fichier n’est pas modifié.
 
 ```cmd
 bin\edr_sim.exe --scan "C:\tests\exemple.exe" -o rapport.json
@@ -120,6 +120,7 @@ Les codes ci-dessous correspondent aux catégories que le programme peut émettr
 | `antivirus statique` | `ANTIVIRUS:PE_ANOMALY` | PE invalide ou tronqué, ou fichier sans signature Authenticode. | `-20` |
 | `antivirus statique` | `ANTIVIRUS:EXTENSION_MISMATCH` | Extension `.exe`/`.dll` incohérente avec le contenu PE, ou contenu PE sous une autre extension. | `-20` |
 | `antivirus statique` | `ANTIVIRUS:SIGNATURE_UNTRUSTED` | Verdict Authenticode défavorable. | `-35` |
+| `antivirus statique` | `ANTIVIRUS:AMSI_BYPASS_INDICATOR` | Symbole AMSI associé à une séquence de patch connue, ou combinaison `AmsiUtils` et `amsiInitFailed`. | `-50` |
 
 ### Couverture du socle et observations supplémentaires
 

@@ -13,7 +13,7 @@ build.bat
 bin\edr_sim.exe -h
 ```
 
-`--scan` lit le fichier, lance l’exécutable, inspecte son processus puis le termine s’il est encore actif. Utilise uniquement des fichiers que tu acceptes d’exécuter. Le fichier n’est pas modifié.
+`--scan` lit le fichier, lance l’exécutable, surveille notamment AMSI dès la reprise du processus, inspecte son PID puis le termine s’il est encore actif. La fenêtre AMSI de démarrage dure au plus une seconde afin de couvrir les exécutables courts. Utilise uniquement des fichiers que tu acceptes d’exécuter. Le fichier n’est pas modifié.
 
 ```cmd
 bin\edr_sim.exe --scan "C:\tests\exemple.exe" -o rapport.json

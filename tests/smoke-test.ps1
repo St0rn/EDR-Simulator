@@ -23,7 +23,7 @@ try {
     Set-Content -LiteralPath $rule -Encoding ASCII -Value @(
         "sha256:$hash smoke-test", "sha256:$hash smoke-test")
     $fileReport = Join-Path $scratch 'file.json'
-    $console = (& $exe --scan $benign --rules $rule -m memory -o $fileReport) -join [Environment]::NewLine
+    $console = (& $exe --scan $benign --rules $rule -m memory,amsi -o $fileReport) -join [Environment]::NewLine
     if ($LASTEXITCODE -ne 0) { throw "Scan de fichier en echec ($LASTEXITCODE)." }
     $json = Get-Content -LiteralPath $fileReport -Raw | ConvertFrom-Json
     $ioc = $json.summary.deduplicated_alerts | Where-Object category -eq 'ANTIVIRUS:IOC_MATCH'
@@ -31,11 +31,35 @@ try {
         $ioc.evasion_penalty -ne 100 -or $json.summary.evasion_score_percent -ne 0) {
         throw 'Correspondance IOC, deduplication ou score incoherent.'
     }
+    if ($json.modules.name -notcontains 'AMSI Startup Monitor') {
+        throw 'La surveillance AMSI de demarrage n''a pas ete executee.'
+    }
     if ($console -notmatch 'Evasion score: 0%') {
         throw 'Score console incoherent avec le JSON.'
     }
+
+    $amsiSample = Join-Path $scratch 'amsi-indicator.exe'
+    Copy-Item -LiteralPath $exe -Destination $amsiSample
+    $stream = [IO.File]::Open($amsiSample, [IO.FileMode]::Append, [IO.FileAccess]::Write)
+    try {
+        $marker = [Text.Encoding]::ASCII.GetBytes('AmsiScanBuffer')
+        $stream.Write($marker, 0, $marker.Length)
+        $patch = [byte[]](0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3)
+        $stream.Write($patch, 0, $patch.Length)
+    } finally {
+        $stream.Dispose()
+    }
+    $amsiReport = Join-Path $scratch 'amsi-indicator.json'
+    & $exe --scan $amsiSample -m amsi -o $amsiReport
+    if ($LASTEXITCODE -ne 0) { throw "Scan AMSI synthetique en echec ($LASTEXITCODE)." }
+    $amsiJson = Get-Content -LiteralPath $amsiReport -Raw | ConvertFrom-Json
+    if ($amsiJson.summary.deduplicated_alerts.category -notcontains
+        'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
+        throw 'Indicateur statique de contournement AMSI absent.'
+    }
+
     $textReport = Join-Path $scratch 'file.txt'
-    & $exe --scan $benign --rules $rule -m memory -o $textReport
+    & $exe --scan $benign --rules $rule -m memory,amsi -o $textReport
     if ($LASTEXITCODE -ne 0 -or
         (Get-Content -LiteralPath $textReport -Raw) -notmatch 'EVASION SCORE: 0%') {
         throw 'Score TXT incoherent avec le JSON.'
@@ -105,7 +129,7 @@ try {
 
     & $exe $process.Id -m memory -o (Join-Path $scratch 'inexistant\rapport.txt')
     if ($LASTEXITCODE -ne 2) { throw "Code inattendu pour l'echec d'ecriture ($LASTEXITCODE)." }
-    Write-Host '[OK] Fichier, IOC, PE tronque, PID, exports et codes verifies.'
+    Write-Host '[OK] Fichier, IOC, AMSI, PE tronque, PID, comparaison, exports et codes verifies.'
 } finally {
     if ($process) {
         if (-not $process.HasExited) { $process.Kill() }

@@ -83,6 +83,7 @@ enum class DetectionCategory {
     FILE_PE_ANOMALY,
     FILE_EXTENSION_MISMATCH,
     FILE_SIGNATURE_UNTRUSTED,
+    FILE_AMSI_BYPASS_INDICATOR,
     MODULE_LOAD_EVENT,
 };
 
@@ -124,6 +125,7 @@ inline const char* CategoryToString(DetectionCategory cat) {
         case DetectionCategory::FILE_PE_ANOMALY: return "ANTIVIRUS:PE_ANOMALY";
         case DetectionCategory::FILE_EXTENSION_MISMATCH: return "ANTIVIRUS:EXTENSION_MISMATCH";
         case DetectionCategory::FILE_SIGNATURE_UNTRUSTED: return "ANTIVIRUS:SIGNATURE_UNTRUSTED";
+        case DetectionCategory::FILE_AMSI_BYPASS_INDICATOR: return "ANTIVIRUS:AMSI_BYPASS_INDICATOR";
         case DetectionCategory::MODULE_LOAD_EVENT: return "MODULE:SYSMON_IMAGE_LOAD";
     }
     return "UNKNOWN";
@@ -271,7 +273,8 @@ public:
             category == "MODULE:STOMPING" ||
             category == "THREAD:INJECTION" ||
             category == "INTEGRITY:PROCESS_TAMPERING" ||
-            category == "STACK:UNBACKED") return 50;
+            category == "STACK:UNBACKED" ||
+            category == "ANTIVIRUS:AMSI_BYPASS_INDICATOR") return 50;
         if (category == "MEMORY:RWX_PAGE" ||
             category == "MEMORY:UNBACKED_EXEC" ||
             category == "THREAD:SUSPICIOUS" ||
