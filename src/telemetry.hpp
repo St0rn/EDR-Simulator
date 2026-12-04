@@ -84,6 +84,14 @@ enum class DetectionCategory {
     FILE_EXTENSION_MISMATCH,
     FILE_SIGNATURE_UNTRUSTED,
     FILE_AMSI_BYPASS_INDICATOR,
+    FILE_SUSPICIOUS_API,
+    FILE_SUSPICIOUS_DLL,
+    FILE_SUSPICIOUS_COMMAND,
+    FILE_PERSISTENCE_INDICATOR,
+    FILE_CREDENTIAL_INDICATOR,
+    FILE_ANTI_ANALYSIS_INDICATOR,
+    FILE_INJECTION_CAPABILITY,
+    FILE_CREDENTIAL_DUMPING_CAPABILITY,
     MODULE_LOAD_EVENT,
 };
 
@@ -126,6 +134,14 @@ inline const char* CategoryToString(DetectionCategory cat) {
         case DetectionCategory::FILE_EXTENSION_MISMATCH: return "ANTIVIRUS:EXTENSION_MISMATCH";
         case DetectionCategory::FILE_SIGNATURE_UNTRUSTED: return "ANTIVIRUS:SIGNATURE_UNTRUSTED";
         case DetectionCategory::FILE_AMSI_BYPASS_INDICATOR: return "ANTIVIRUS:AMSI_BYPASS_INDICATOR";
+        case DetectionCategory::FILE_SUSPICIOUS_API: return "ANTIVIRUS:SUSPICIOUS_API";
+        case DetectionCategory::FILE_SUSPICIOUS_DLL: return "ANTIVIRUS:SUSPICIOUS_DLL";
+        case DetectionCategory::FILE_SUSPICIOUS_COMMAND: return "ANTIVIRUS:SUSPICIOUS_COMMAND";
+        case DetectionCategory::FILE_PERSISTENCE_INDICATOR: return "ANTIVIRUS:PERSISTENCE_INDICATOR";
+        case DetectionCategory::FILE_CREDENTIAL_INDICATOR: return "ANTIVIRUS:CREDENTIAL_INDICATOR";
+        case DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR: return "ANTIVIRUS:ANTI_ANALYSIS_INDICATOR";
+        case DetectionCategory::FILE_INJECTION_CAPABILITY: return "ANTIVIRUS:INJECTION_CAPABILITY";
+        case DetectionCategory::FILE_CREDENTIAL_DUMPING_CAPABILITY: return "ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY";
         case DetectionCategory::MODULE_LOAD_EVENT: return "MODULE:SYSMON_IMAGE_LOAD";
     }
     return "UNKNOWN";
@@ -263,6 +279,7 @@ public:
 
     static int EvasionPenalty(Severity level, const std::string& category) {
         if (level == Severity::INFO) return 0;
+        if (category == "ANTIVIRUS:PE_ANOMALY" && level == Severity::LOW) return 5;
         if (category == "ANTIVIRUS:IOC_MATCH" ||
             category == "ANTIVIRUS:SIGNATURE_MATCH") return 100;
         if (category == "MEMORY:SHELLCODE" ||
@@ -280,7 +297,9 @@ public:
             category == "THREAD:SUSPICIOUS" ||
             category == "SYSCALL:DIRECT" ||
             category == "MODULE:SIGNATURE_UNTRUSTED" ||
-            category == "ANTIVIRUS:SIGNATURE_UNTRUSTED") return 35;
+            category == "ANTIVIRUS:SIGNATURE_UNTRUSTED" ||
+            category == "ANTIVIRUS:INJECTION_CAPABILITY" ||
+            category == "ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY") return 35;
         if (category == "ANTIVIRUS:PE_ANOMALY" ||
             category == "ANTIVIRUS:EXTENSION_MISMATCH" ||
             category == "MODULE:UNSIGNED" ||

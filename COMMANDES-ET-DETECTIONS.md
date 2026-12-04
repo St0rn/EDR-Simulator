@@ -65,7 +65,7 @@ echo %ERRORLEVEL%
 |---|---|---|
 | `-h` | `--help` | Affiche l’aide colorée, la syntaxe, les modules et les codes de sortie. |
 | — | `--scan <exécutable>` | Analyse le fichier, l’exécute, inspecte le processus puis le termine. Incompatible avec le suivi continu. |
-| — | `--compare <A> <B>` | Inspecte deux processus actifs par nom ou PID avec les mêmes modules, puis compare leurs Evasion scores et détections. Incompatible avec `--scan` et le suivi continu. |
+| — | `--compare <A> <B>` | Compare soit deux processus actifs par nom/PID, soit deux chemins d’exécutables. Deux fichiers suivent chacun le pipeline complet de `--scan`. Incompatible avec `--scan` et le suivi continu. |
 | — | `--rules <fichier>` | Charge des règles locales `sha256:` et `hex:`; les lignes vides, commentaires `#` et libellés sont acceptés. |
 | `-c` | `--continuous` | Répète le scan sur le même processus. Le suivi s’arrête à sa fermeture ou avec `Ctrl+C`. |
 | `-i <ms>` | `--interval <ms>` | Attend entre les scans. La valeur par défaut est 5 000 ms, entre 100 et 3 600 000 ms. |
@@ -74,7 +74,7 @@ echo %ERRORLEVEL%
 | `-o <fichier>` | `--output <fichier>` | Écrit en JSON si le nom finit par `.json`. Les autres extensions produisent un rapport texte. |
 | `-v` | `--verbose` | Affiche les diagnostics des modules dans le terminal. Les rapports exportés incluent ces diagnostics. |
 
-Les dix modules dynamiques sont actifs par défaut. Ajoute `sysmon` à la liste pour lire le journal, par exemple `-m all,sysmon`. Le suivi continu affiche les scans successifs et exporte un rapport consolidé de toute la session.
+Pour `--scan` sans `-m`, les dix modules dynamiques et `sysmon` sont actifs par défaut, en plus de l’antivirus statique. Une sélection explicite reste prioritaire : ajoute alors `sysmon` à la liste, par exemple `-m all,sysmon`. Pour une cible active par nom ou PID, `sysmon` demeure optionnel. Le suivi continu affiche les scans successifs et exporte un rapport consolidé de toute la session.
 
 ## Détections
 
@@ -117,16 +117,26 @@ Les codes ci-dessous correspondent aux catégories que le programme peut émettr
 | `sysmon` | `MODULE:SYSMON_IMAGE_LOAD` | Événement 7 rapproché du PID et de l’heure de création du processus. | `0` |
 | `antivirus statique` | `ANTIVIRUS:IOC_MATCH` | SHA-256 du fichier identique à une règle locale. | `-100` |
 | `antivirus statique` | `ANTIVIRUS:SIGNATURE_MATCH` | Séquence d’octets identique à une signature locale `hex:`. | `-100` |
-| `antivirus statique` | `ANTIVIRUS:PE_ANOMALY` | PE invalide ou tronqué, ou fichier sans signature Authenticode. | `-20` |
+| `antivirus statique` | `ANTIVIRUS:PE_ANOMALY` | PE invalide ou tronqué. | `-20` |
+| `antivirus statique` | `ANTIVIRUS:PE_ANOMALY` | Signature Authenticode absente. Ce constat `LOW` n’est pas une preuve de malveillance. | `-5` |
 | `antivirus statique` | `ANTIVIRUS:EXTENSION_MISMATCH` | Extension `.exe`/`.dll` incohérente avec le contenu PE, ou contenu PE sous une autre extension. | `-20` |
-| `antivirus statique` | `ANTIVIRUS:SIGNATURE_UNTRUSTED` | Verdict Authenticode défavorable. | `-35` |
+| `antivirus statique` | `ANTIVIRUS:SIGNATURE_UNTRUSTED` | Signature invalide ou contenu altéré, certificat révoqué/expiré, chaîne ou signataire non approuvé. | `-35` |
 | `antivirus statique` | `ANTIVIRUS:AMSI_BYPASS_INDICATOR` | Symbole AMSI associé à une séquence de patch connue, ou combinaison `AmsiUtils` et `amsiInitFailed`. | `-50` |
+| `antivirus statique` | `ANTIVIRUS:SUSPICIOUS_API` | API sensible liée à la mémoire, l’injection, la résolution dynamique ou au réseau, avec offset fichier. | `0` |
+| `antivirus statique` | `ANTIVIRUS:SUSPICIOUS_DLL` | Référence à une DLL de sécurité telle que `amsi.dll`, avec offset fichier. | `0` |
+| `antivirus statique` | `ANTIVIRUS:SUSPICIOUS_COMMAND` | Référence à PowerShell, `cmd.exe` ou un binaire Windows fréquemment utilisé comme proxy d’exécution. | `0` |
+| `antivirus statique` | `ANTIVIRUS:PERSISTENCE_INDICATOR` | Chaîne liée à une clé Run, une tâche planifiée ou un service. | `0` |
+| `antivirus statique` | `ANTIVIRUS:CREDENTIAL_INDICATOR` | Chaîne liée à LSASS, aux minidumps ou aux secrets LSA. | `0` |
+| `antivirus statique` | `ANTIVIRUS:ANTI_ANALYSIS_INDICATOR` | API anti-débogage ou marqueur de machine virtuelle. | `0` |
+| `antivirus statique` | `ANTIVIRUS:INJECTION_CAPABILITY` | Corrélation allocation + écriture distante + exécution distante. | `-35` |
+| `antivirus statique` | `ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY` | Corrélation cible LSASS + création de minidump. | `-35` |
 
 ### Couverture du socle et observations supplémentaires
 
 - **Mémoire et intégrité.** L’analyse locale couvre les permissions mémoire, les signatures, les plages exécutables, la comparaison de code avec le fichier sur disque et la comparaison de données AMSI. Les contrôles ETW visent `EtwEventWrite`, `EtwEventRegister`, `NtTraceEvent` et `NtTraceControl`. Les contrôles AMSI visent `AmsiScanBuffer`, `AmsiOpenSession` et `AmsiScanString`.
 - **Pile et débogage.** L’inspecteur de pile lit le contexte et des emplacements de la pile brute. Il reprend le thread après l’inspection. Le rapport décrit des pointeurs candidats, avec l’indicateur de tas issu de `NtGlobalFlag` présenté dans le module de débogage.
-- **Fichiers des modules.** L’audit Authenticode examine la signature intégrée puis consulte les catalogues locaux lorsque nécessaire. Il utilise le cache Windows et présente une vérification indisponible comme un diagnostic. Un verdict de confiance dépend du fichier accessible et des données de confiance locales. [Microsoft Learn — Authenticode](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/authenticode)
+- **Fichiers des modules.** L’audit Authenticode examine la signature intégrée puis consulte les catalogues locaux lorsque nécessaire. Une signature absente (`-5`) est distinguée d’une signature invalide, altérée, révoquée ou non approuvée (`-35`). Une signature valide confirme le contrôle Authenticode mais ne rend pas automatiquement le fichier fiable ou inoffensif. Une vérification indisponible reste un diagnostic sans pénalité. [Microsoft Learn — Authenticode](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/authenticode)
+- **Capacités statiques.** Les noms d’API, DLL, commandes et marqueurs anti-analyse sont exportés avec leur offset sous les identifiants `STR-001` à `STR-006`. Pris isolément, ils sont contextuels et ne réduisent pas le score. Les corrélations `CAP-001` (injection) et `CAP-002` (collecte d’identifiants) reçoivent une pénalité car plusieurs capacités complémentaires sont présentes. La présence statique ne prouve pas que le comportement a été exécuté; les détecteurs mémoire et processus assurent cette corroboration dynamique.
 - **Événements de processus.** `sysmon` lit le journal existant `Microsoft-Windows-Sysmon/Operational` et rapproche le PID des événements avec l’heure de démarrage du processus. Chaque scan examine au plus 128 enregistrements correspondants sur les dernières 24 heures. Les événements peuvent réapparaître dans des scans successifs puis sont dédupliqués dans le bilan. Le module dépend des événements 7, 8, 10 et 25 effectivement collectés et des droits de lecture du journal. [Microsoft Learn — Événements Sysmon](https://learn.microsoft.com/fr-fr/windows/security/operating-system-security/sysmon/sysmon-events)
 - **Intégrité de l’analyse.** Les listes de modules adaptent la taille de leur tampon. Le parseur PE vérifie les bornes des en-têtes, des sections et des exports avant d’utiliser leurs données.
 
@@ -163,10 +173,11 @@ Le résultat est borné entre `0 %` et `100 %`. Les occurrences identiques n’a
 
 ### Comparer deux processus
 
-`--compare` produit deux scans indépendants avec la même configuration. La comparaison utilise la catégorie, le module et l’élément observé pour séparer les détections communes de celles propres à A ou B.
+`--compare` produit deux scans indépendants avec la même configuration. Les arguments doivent être deux processus actifs ou deux fichiers existants; les formes mixtes sont refusées. Pour deux exécutables, l’analyse statique, la passe suspendue, la surveillance AMSI, la reprise et Sysmon par défaut sont appliqués à chacun. La comparaison utilise la catégorie, le module et l’élément observé pour séparer les détections communes de celles propres à A ou B.
 
 ```cmd
 bin\edr_sim.exe --compare 1234 5678 -m memory,module -o comparaison.json
+bin\edr_sim.exe --compare avant.exe apres.exe -o comparaison-fichiers.json
 ```
 
 Le JSON comparatif contient `mode: "compare"`, `left`, `right`, `evasion_score_delta`, `shared_detections`, `left_only_detections` et `right_only_detections`. Le delta est calculé comme `score B - score A`; une valeur positive indique que B a le meilleur Evasion score.

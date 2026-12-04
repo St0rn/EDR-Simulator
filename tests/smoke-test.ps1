@@ -27,15 +27,37 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Scan de fichier en echec ($LASTEXITCODE)." }
     $json = Get-Content -LiteralPath $fileReport -Raw | ConvertFrom-Json
     $ioc = $json.summary.deduplicated_alerts | Where-Object category -eq 'ANTIVIRUS:IOC_MATCH'
+    $unsigned = $json.summary.deduplicated_alerts | Where-Object {
+        $_.category -eq 'ANTIVIRUS:PE_ANOMALY' -and
+        $_.observed -match 'absence ne constitue pas'
+    }
     if (-not $ioc -or $ioc.occurrences -ne 2 -or
         $ioc.evasion_penalty -ne 100 -or $json.summary.evasion_score_percent -ne 0) {
         throw 'Correspondance IOC, deduplication ou score incoherent.'
     }
-    if ($json.modules.name -notcontains 'AMSI Startup Monitor') {
+    if (-not $unsigned -or @($unsigned).Count -ne 1 -or $unsigned.evasion_penalty -ne 5) {
+        throw 'Fichier non signe: penalite ou deduplication incoherente.'
+    }
+    $penaltySum = ($json.summary.deduplicated_alerts |
+        Measure-Object -Property evasion_penalty -Sum).Sum
+    $expectedScore = [Math]::Max(0, 100 - [int]$penaltySum)
+    if ($json.summary.evasion_score_percent -ne $expectedScore) {
+        throw 'Calcul final de l''Evasion score incoherent.'
+    }
+    if ($json.modules.name -notcontains 'AMSI Monitor') {
         throw 'La surveillance AMSI de demarrage n''a pas ete executee.'
     }
     if ($console -notmatch 'Evasion score: 0%') {
         throw 'Score console incoherent avec le JSON.'
+    }
+
+    $signedReport = Join-Path $scratch 'signed-system-file.json'
+    & $exe --scan $env:ComSpec -m amsi -o $signedReport
+    if ($LASTEXITCODE -ne 0) { throw "Scan du fichier signe en echec ($LASTEXITCODE)." }
+    $signedJson = Get-Content -LiteralPath $signedReport -Raw | ConvertFrom-Json
+    if ($signedJson.summary.deduplicated_alerts.category -contains 'ANTIVIRUS:PE_ANOMALY' -or
+        (($signedJson.modules.diagnostics -join ' ') -notmatch 'ne garantit pas')) {
+        throw 'Un fichier signe a ete considere fiable ou non signe a tort.'
     }
 
     $amsiSample = Join-Path $scratch 'amsi-indicator.exe'
@@ -46,6 +68,11 @@ try {
         $stream.Write($marker, 0, $marker.Length)
         $patch = [byte[]](0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3)
         $stream.Write($patch, 0, $patch.Length)
+        $capabilities = [Text.Encoding]::ASCII.GetBytes(
+            'VirtualAlloc VirtualProtect CreateRemoteThread NtAllocateVirtualMemory ' +
+            'WriteProcessMemory amsi.dll lsass.exe MiniDumpWriteDump ' +
+            'powershell.exe CurrentVersion\Run IsDebuggerPresent')
+        $stream.Write($capabilities, 0, $capabilities.Length)
     } finally {
         $stream.Dispose()
     }
@@ -56,6 +83,46 @@ try {
     if ($amsiJson.summary.deduplicated_alerts.category -notcontains
         'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
         throw 'Indicateur statique de contournement AMSI absent.'
+    }
+    foreach ($category in @('ANTIVIRUS:SUSPICIOUS_API', 'ANTIVIRUS:SUSPICIOUS_DLL',
+        'ANTIVIRUS:SUSPICIOUS_COMMAND', 'ANTIVIRUS:PERSISTENCE_INDICATOR',
+        'ANTIVIRUS:ANTI_ANALYSIS_INDICATOR', 'ANTIVIRUS:INJECTION_CAPABILITY',
+        'ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY')) {
+        if ($amsiJson.summary.deduplicated_alerts.category -notcontains $category) {
+            throw "Signal statique absent: $category"
+        }
+    }
+
+    $fileComparison = Join-Path $scratch 'compare-files.json'
+    & $exe --compare $benign $amsiSample -m amsi -o $fileComparison
+    if ($LASTEXITCODE -ne 0) { throw "Comparaison de fichiers en echec ($LASTEXITCODE)." }
+    $fileComparisonJson = Get-Content -LiteralPath $fileComparison -Raw | ConvertFrom-Json
+    if ($fileComparisonJson.mode -ne 'compare' -or
+        $fileComparisonJson.right_only_detections.category -notcontains
+            'ANTIVIRUS:AMSI_BYPASS_INDICATOR') {
+        throw 'Rapport de comparaison de deux executables incoherent.'
+    }
+
+    $defaultReport = Join-Path $scratch 'default-modules.json'
+    & $exe --scan $benign -o $defaultReport
+    if ($LASTEXITCODE -ne 0) { throw "Scan par defaut en echec ($LASTEXITCODE)." }
+    $defaultJson = Get-Content -LiteralPath $defaultReport -Raw | ConvertFrom-Json
+    $expectedModules = @('Antivirus statique', 'Memory Scanner', 'NTDLL Integrity Checker',
+        'ETW Monitor', 'AMSI Monitor', 'Thread Analyzer', 'Module Inspector',
+        'Syscall Detector', 'Behavior Monitor', 'Anti-Debug Detector', 'Call Stack Inspector')
+    $expectedModules += 'Sysmon Audit'
+    foreach ($module in $expectedModules) {
+        if ($defaultJson.modules.name -notcontains $module) {
+            throw "Module par defaut non execute: $module"
+        }
+    }
+    $targetSignatureFindings = @($defaultJson.summary.deduplicated_alerts | Where-Object {
+        $_.observed -like "*$benign*" -and
+        ($_.category -eq 'ANTIVIRUS:PE_ANOMALY' -or $_.category -eq 'MODULE:UNSIGNED')
+    })
+    if ($targetSignatureFindings.Count -ne 1 -or
+        $targetSignatureFindings[0].evasion_penalty -ne 5) {
+        throw 'Le fichier cible non signe a recu plusieurs penalites.'
     }
 
     $textReport = Join-Path $scratch 'file.txt'

@@ -15,6 +15,8 @@ bin\edr_sim.exe -h
 
 `--scan` lit le fichier, lance l’exécutable, surveille notamment AMSI dès la reprise du processus, inspecte son PID puis le termine s’il est encore actif. La fenêtre AMSI de démarrage dure au plus une seconde afin de couvrir les exécutables courts. Utilise uniquement des fichiers que tu acceptes d’exécuter. Le fichier n’est pas modifié.
 
+Sans option `-m`, `--scan` exécute les dix modules locaux, l’antivirus statique et l’audit Sysmon. Une sélection explicite avec `-m` reste prioritaire; `sysmon` doit alors être nommé pour être inclus.
+
 ```cmd
 bin\edr_sim.exe --scan "C:\tests\exemple.exe" -o rapport.json
 bin\edr_sim.exe --compare 1234 5678 -m all,sysmon -o comparaison.json
@@ -24,7 +26,9 @@ Des règles locales facultatives se chargent avec `--rules regles.txt` (`sha256:
 
 Le bilan fournit un **Evasion score** de `0 %` (très détectable par les contrôles activés) à `100 %` (aucun signal exploitable observé), avec une pénalité par détection dédupliquée. Ce score mesure uniquement la couverture du simulateur et ne garantit pas l’indétectabilité face à un EDR réel.
 
-`--compare <nom-ou-PID-A> <nom-ou-PID-B>` inspecte deux processus actifs avec les mêmes modules. Le bilan indique le delta d’Evasion score, les détections communes et celles propres à chaque cible. `-o` produit un rapport comparatif TXT ou JSON.
+L’analyse statique distingue une signature Authenticode absente (`LOW`, `-5`) d’une signature invalide, altérée ou révoquée. Une signature valide n’est pas considérée comme une garantie de fiabilité. Le moteur inventorie également les API sensibles, commandes, DLL, marqueurs de persistance, collecte d’identifiants et anti-analyse; ces chaînes restent informatives jusqu’à ce qu’une combinaison cohérente ou un comportement dynamique les corrobore.
+
+`--compare <A> <B>` accepte soit deux processus actifs (noms ou PID), soit deux chemins d’exécutables. Pour deux fichiers, chaque cible suit le pipeline complet de `--scan` avec la même configuration. Le bilan indique le delta d’Evasion score, les détections communes et celles propres à chaque cible. `-o` produit un rapport comparatif TXT ou JSON.
 
 `INSTALLER.bat` vérifie les outils et lance la compilation. `DIAGNOSTIC-SDK.md` décrit la vérification des en-têtes du SDK.
 

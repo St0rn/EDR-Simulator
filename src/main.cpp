@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 #include <signal.h>
 
@@ -48,7 +49,7 @@ void PrintUsage(const char* programName) {
     constexpr HelpOption options[] = {
         {"-h, --help", "Afficher cette aide"},
         {"--scan <executable>", "Analyser le fichier puis l’exécuter et inspecter son processus"},
-        {"--compare <A> <B>", "Comparer deux processus actifs avec les mêmes contrôles"},
+        {"--compare <A> <B>", "Comparer deux processus actifs ou deux exécutables"},
         {"--rules <fichier>", "Charger des règles locales sha256: ou hex:"},
         {"-c, --continuous", "Répéter le scan"},
         {"-i, --interval <ms>", "Pause entre les scans, 5000 ms par défaut"},
@@ -68,7 +69,7 @@ void PrintUsage(const char* programName) {
     printf("    memory, ntdll, etw, amsi, thread, module,\n"
            "    syscall, behavior, antidebug, callstack\n");
     printf("    all     Dix modules locaux, activés par défaut\n"
-           "    sysmon  Lecture du journal Sysmon existant, sur demande\n");
+           "    sysmon  Activé par défaut avec --scan sans -m; sinon sur demande\n");
 
     EDR::PrintColored(EDR::Color::White, "\n  EXEMPLES\n");
     printf("    bin\\edr_sim.exe --scan C:\\tests\\exemple.exe -o rapport.json\n"
@@ -123,7 +124,7 @@ static bool ResolveProcessTarget(const std::string& target, DWORD& targetPid,
 }
 
 static EDR::ModuleResult MonitorAmsiDuringStartup(HANDLE process, int windowMs) {
-    EDR::ModuleResult combined("AMSI Startup Monitor");
+    EDR::ModuleResult combined("AMSI Monitor");
     const auto started = std::chrono::steady_clock::now();
     bool amsiLoaded = false;
     while (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
@@ -152,7 +153,162 @@ static EDR::ModuleResult MonitorAmsiDuringStartup(HANDLE process, int windowMs) 
             ? "amsi.dll observe sans patch pendant la fenetre de demarrage."
             : "amsi.dll non observe pendant la fenetre de demarrage.");
     }
+    if (combined.ChecksRun > 0) {
+        combined.Diagnostics.push_back(
+            "Surveillance AMSI de demarrage executee pendant la reprise du processus.");
+    }
     return combined;
+}
+
+static void MergeModuleResult(EDR::ScanReport& report, const EDR::ModuleResult& source) {
+    const auto found = std::find_if(report.ModuleResults.begin(), report.ModuleResults.end(),
+        [&source](const EDR::ModuleResult& module) {
+            return module.ModuleName == source.ModuleName;
+        });
+    if (found == report.ModuleResults.end()) {
+        report.ModuleResults.push_back(source);
+        return;
+    }
+    found->ChecksRun += source.ChecksRun;
+    found->DetectionsFound += source.DetectionsFound;
+    found->ScanTimeMs += source.ScanTimeMs;
+    found->Alerts.insert(found->Alerts.end(), source.Alerts.begin(), source.Alerts.end());
+    for (const auto& diagnostic : source.Diagnostics) {
+        if (std::find(found->Diagnostics.begin(), found->Diagnostics.end(), diagnostic) ==
+                found->Diagnostics.end()) {
+            found->Diagnostics.push_back(diagnostic);
+        }
+    }
+}
+
+static EDR::ScanReport MergeDynamicScans(EDR::ScanReport baseline,
+                                         const EDR::ScanReport& runtime) {
+    for (const auto& module : runtime.ModuleResults) MergeModuleResult(baseline, module);
+    baseline.ScanEnd = (std::max)(baseline.ScanEnd, runtime.ScanEnd);
+    baseline.ScanNumber = 1;
+    baseline.Continuous = false;
+    if (baseline.Status == EDR::ScanStatus::Completed ||
+        runtime.Status == EDR::ScanStatus::Completed) {
+        baseline.Status = EDR::ScanStatus::Completed;
+        baseline.Win32Error = ERROR_SUCCESS;
+    } else {
+        baseline.Status = runtime.Status;
+        baseline.Win32Error = runtime.Win32Error;
+    }
+    return baseline;
+}
+
+static void SuppressDuplicateTargetSignature(EDR::ScanReport& report,
+                                             const EDR::ModuleResult& staticResult,
+                                             const std::string& targetPath) {
+    bool unsignedTarget = false, untrustedTarget = false;
+    for (const auto& alert : staticResult.Alerts) {
+        unsignedTarget = unsignedTarget ||
+            (alert.Category == EDR::DetectionCategory::FILE_PE_ANOMALY &&
+             alert.Level == EDR::Severity::LOW);
+        untrustedTarget = untrustedTarget ||
+            alert.Category == EDR::DetectionCategory::FILE_SIGNATURE_UNTRUSTED;
+    }
+    if (!unsignedTarget && !untrustedTarget) return;
+
+    const auto target = EDR::Lower(targetPath);
+    for (auto& module : report.ModuleResults) {
+        if (module.ModuleName != "Module Inspector") continue;
+        const auto before = module.Alerts.size();
+        module.Alerts.erase(std::remove_if(module.Alerts.begin(), module.Alerts.end(),
+            [&](const EDR::Alert& alert) {
+                const bool duplicateVerdict =
+                    (unsignedTarget && alert.Category == EDR::DetectionCategory::MODULE_UNSIGNED) ||
+                    (untrustedTarget && alert.Category ==
+                        EDR::DetectionCategory::MODULE_SIGNATURE_UNTRUSTED);
+                return duplicateVerdict &&
+                    EDR::Lower(alert.Details).find(target) != std::string::npos;
+            }), module.Alerts.end());
+        if (module.Alerts.size() != before) {
+            module.DetectionsFound = static_cast<int>(module.Alerts.size());
+            module.Diagnostics.push_back(
+                "Verdict de signature du module principal deduplique avec l'analyse statique.");
+        }
+    }
+}
+
+static bool IsExecutableFileTarget(const std::string& value) {
+    const DWORD attributes = GetFileAttributesA(value.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static std::string AbsolutePath(const std::string& value) {
+    char path[32768] = {};
+    const DWORD length = GetFullPathNameA(value.c_str(), static_cast<DWORD>(sizeof(path)),
+        path, nullptr);
+    return length > 0 && length < sizeof(path) ? std::string(path) : value;
+}
+
+static EDR::ScanReport RunExecutableTarget(const std::string& inputPath,
+                                           const EDR::EngineConfig& config) {
+    const std::string path = AbsolutePath(inputPath);
+    DWORD fileError = ERROR_SUCCESS;
+    EDR::FileScanner scanner;
+    auto staticResult = scanner.Scan(path, config.RulesPath, fileError);
+
+    EDR::ScanReport unavailable;
+    unavailable.TargetProcess = path;
+    unavailable.ScanStart = unavailable.ScanEnd = time(nullptr);
+    unavailable.ScanNumber = 1;
+    unavailable.Win32Error = fileError;
+    unavailable.ModuleResults.push_back(staticResult);
+    if (staticResult.ChecksRun == 0) {
+        unavailable.Status = EDR::ScanStatus::NoChecks;
+        return unavailable;
+    }
+
+    STARTUPINFOA startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    const std::string commandText = "\"" + path + "\"";
+    std::vector<char> command(commandText.begin(), commandText.end());
+    command.push_back('\0');
+    const auto separator = path.find_last_of("\\/");
+    const std::string workingDirectory = separator == std::string::npos ?
+        std::string() : path.substr(0, separator);
+    if (!CreateProcessA(path.c_str(), command.data(), nullptr, nullptr, FALSE,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
+            workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
+            &startup, &process)) {
+        unavailable.Status = EDR::ScanStatus::OpenFailed;
+        unavailable.Win32Error = GetLastError();
+        unavailable.ModuleResults.front().Diagnostics.push_back(
+            "Execution dynamique impossible (Win32 " +
+            std::to_string(unavailable.Win32Error) + ").");
+        return unavailable;
+    }
+
+    EDR::Engine engine(config);
+    auto baseline = engine.RunScan(process.dwProcessId, path);
+    ResumeThread(process.hThread);
+    EDR::ModuleResult startupAmsi;
+    if (config.EnableAmsiMonitor) {
+        startupAmsi = MonitorAmsiDuringStartup(process.hProcess, 1000);
+    }
+    auto runtime = engine.RunScan(process.dwProcessId, path);
+    auto report = MergeDynamicScans(std::move(baseline), runtime);
+    if (startupAmsi.ChecksRun > 0) MergeModuleResult(report, startupAmsi);
+    if (runtime.Status == EDR::ScanStatus::TargetExited) {
+        staticResult.Diagnostics.push_back(
+            "Le processus s’est termine apres la surveillance de demarrage; "
+            "la passe suspendue garantit l’execution des modules selectionnes.");
+    }
+    SuppressDuplicateTargetSignature(report, staticResult, path);
+    report.ModuleResults.insert(report.ModuleResults.begin(), staticResult);
+
+    if (WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(process.hProcess, 0);
+        WaitForSingleObject(process.hProcess, 2000);
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return report;
 }
 
 int main(int argc, char* argv[]) {
@@ -170,6 +326,8 @@ int main(int argc, char* argv[]) {
     bool showHelp = false;
     bool fileMode = false;
     bool compareMode = false;
+    bool modulesSpecified = false;
+    bool compareFiles = false;
     std::string compareLeft, compareRight;
 
     for (int i = 1; i < argc; i++) {
@@ -215,6 +373,7 @@ int main(int argc, char* argv[]) {
                 EDR::PrintAlert("Liste de modules invalide. Consulte l’aide avec -h.");
                 return 1;
             }
+            modulesSpecified = true;
         } else if (arg == "-o" || arg == "--output") {
             if (i + 1 == argc || argv[i + 1][0] == '\0') {
                 EDR::PrintAlert("Indique le chemin du rapport après -o.");
@@ -242,6 +401,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (compareMode) {
+        const bool leftFile = IsExecutableFileTarget(compareLeft);
+        const bool rightFile = IsExecutableFileTarget(compareRight);
+        if (leftFile != rightFile) {
+            EDR::PrintAlert("--compare attend soit deux fichiers, soit deux noms/PID actifs.");
+            return 1;
+        }
+        compareFiles = leftFile && rightFile;
+    }
     if (fileMode && config.ContinuousMode) {
         EDR::PrintAlert("--scan exécute un scan unique; --continuous cible un PID ou un nom actif.");
         return 1;
@@ -254,21 +422,29 @@ int main(int argc, char* argv[]) {
         EDR::PrintColored(EDR::Color::Red, "\n  [ERROR] No target specified\n\n");
         return 1;
     }
+    if ((fileMode || compareFiles) && !modulesSpecified) {
+        config.EnableSysmonAudit = true;
+    }
 
     EDR::PrintBanner();
 
     if (compareMode) {
-        DWORD leftPid = 0, rightPid = 0;
-        std::string leftName, rightName;
-        if (!ResolveProcessTarget(compareLeft, leftPid, leftName) ||
-            !ResolveProcessTarget(compareRight, rightPid, rightName)) {
-            EDR::PrintAlert("Une des deux cibles de comparaison est introuvable ou invalide.");
-            return 1;
-        }
-        EDR::Engine engine(config);
         EDR::ComparisonReport comparison;
-        comparison.Left = engine.RunScan(leftPid, leftName);
-        comparison.Right = engine.RunScan(rightPid, rightName);
+        if (compareFiles) {
+            comparison.Left = RunExecutableTarget(compareLeft, config);
+            comparison.Right = RunExecutableTarget(compareRight, config);
+        } else {
+            DWORD leftPid = 0, rightPid = 0;
+            std::string leftName, rightName;
+            if (!ResolveProcessTarget(compareLeft, leftPid, leftName) ||
+                !ResolveProcessTarget(compareRight, rightPid, rightName)) {
+                EDR::PrintAlert("Une des deux cibles de comparaison est introuvable ou invalide.");
+                return 1;
+            }
+            EDR::Engine engine(config);
+            comparison.Left = engine.RunScan(leftPid, leftName);
+            comparison.Right = engine.RunScan(rightPid, rightName);
+        }
         comparison.Left.Print(config.Verbose);
         comparison.Right.Print(config.Verbose);
         comparison.Print();
@@ -349,10 +525,6 @@ int main(int argc, char* argv[]) {
         }
         targetPid = launched.dwProcessId;
         processName = target;
-        ResumeThread(launched.hThread);
-        if (config.EnableAmsiMonitor) {
-            startupAmsi = MonitorAmsiDuringStartup(launched.hProcess, 1000);
-        }
     } else {
         if (!ResolveProcessTarget(target, targetPid, processName)) {
             EDR::PrintColored(EDR::Color::Red,
@@ -406,27 +578,26 @@ int main(int argc, char* argv[]) {
     if (config.ContinuousMode) {
         exitCode = engine.RunContinuous(targetPid, processName);
     } else {
-        auto report = engine.RunScan(targetPid, processName);
+        EDR::ScanReport report;
         if (fileMode) {
-            if (report.Status == EDR::ScanStatus::TargetExited) {
-                if (startupAmsi.ChecksRun > 0) {
-                    report.Status = EDR::ScanStatus::Completed;
-                    report.Win32Error = ERROR_SUCCESS;
-                } else {
-                    staticResult.Diagnostics.push_back(
-                        "Le processus s’est termine avant tout controle dynamique exploitable.");
-                }
+            // Guarantee one pass of every enabled module before user code can exit.
+            auto baseline = engine.RunScan(targetPid, processName);
+            ResumeThread(launched.hThread);
+            if (config.EnableAmsiMonitor) {
+                startupAmsi = MonitorAmsiDuringStartup(launched.hProcess, 1000);
             }
-            if (startupAmsi.ChecksRun > 0) {
-                if (!startupAmsi.Alerts.empty()) {
-                    report.ModuleResults.erase(std::remove_if(report.ModuleResults.begin(),
-                        report.ModuleResults.end(), [](const EDR::ModuleResult& module) {
-                            return module.ModuleName == "AMSI Monitor";
-                        }), report.ModuleResults.end());
-                }
-                report.ModuleResults.insert(report.ModuleResults.begin(), startupAmsi);
+            auto runtime = engine.RunScan(targetPid, processName);
+            report = MergeDynamicScans(std::move(baseline), runtime);
+            if (startupAmsi.ChecksRun > 0) MergeModuleResult(report, startupAmsi);
+            if (runtime.Status == EDR::ScanStatus::TargetExited) {
+                staticResult.Diagnostics.push_back(
+                    "Le processus s’est termine apres la surveillance de demarrage; "
+                    "la passe suspendue garantit l’execution des modules selectionnes.");
             }
+            SuppressDuplicateTargetSignature(report, staticResult, target);
             report.ModuleResults.insert(report.ModuleResults.begin(), staticResult);
+        } else {
+            report = engine.RunScan(targetPid, processName);
         }
         report.Print(config.Verbose);
 

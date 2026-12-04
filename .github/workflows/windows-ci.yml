@@ -1,0 +1,22 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-smoke-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build MSVC x64
+        shell: cmd
+        run: build.bat
+
+      - name: Run smoke test
+        shell: powershell
+        run: .\tests\smoke-test.ps1

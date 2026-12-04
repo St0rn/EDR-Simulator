@@ -20,6 +20,27 @@ struct SignatureResult {
     LONG Error = 0;
 };
 
+inline const char* SignatureFailureReason(LONG status) {
+    switch (status) {
+        case TRUST_E_BAD_DIGEST:
+            return "signature invalide ou contenu altere";
+        case CERT_E_REVOKED:
+            return "certificat de signature revoque";
+        case CERT_E_EXPIRED:
+            return "certificat de signature expire";
+        case TRUST_E_EXPLICIT_DISTRUST:
+            return "signataire explicitement non approuve";
+        case TRUST_E_SUBJECT_NOT_TRUSTED:
+            return "signature ou signataire non approuve";
+        case CERT_E_UNTRUSTEDROOT:
+            return "racine de certification non approuvee";
+        case CERT_E_CHAINING:
+            return "chaine de certification incomplete";
+        default:
+            return "echec de validation Authenticode";
+    }
+}
+
 inline SignatureResult TrustVerdict(LONG status) {
     switch (status) {
         case ERROR_SUCCESS:

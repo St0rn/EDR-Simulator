@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -105,16 +106,27 @@ public:
         }
 
         CheckAmsiBypassIndicators(data, result);
+        CheckSuspiciousStrings(data, result);
 
         ++result.ChecksRun;
         const auto signature = CheckModuleSignature(ToWide(path));
         if (signature.Verdict == SignatureVerdict::Untrusted) {
             result.Alerts.emplace_back(Severity::HIGH,
                 DetectionCategory::FILE_SIGNATURE_UNTRUSTED,
-                "Signature Authenticode non approuvee", "WinTrust " + std::to_string(signature.Error));
+                "Signature Authenticode invalide ou non approuvee",
+                std::string(SignatureFailureReason(signature.Error)) +
+                    " (WinTrust " + std::to_string(signature.Error) +
+                    "). Ce verdict est distinct de l'absence de signature.");
         } else if (signature.Verdict == SignatureVerdict::Unsigned) {
             result.Alerts.emplace_back(Severity::LOW, DetectionCategory::FILE_PE_ANOMALY,
-                "Fichier sans signature Authenticode", path);
+                "Fichier sans signature Authenticode",
+                "Aucune signature numerique Authenticode n'a ete trouvee. "
+                "Cette absence ne constitue pas, a elle seule, une preuve de malveillance. "
+                "Fichier: " + path);
+        } else if (signature.Verdict == SignatureVerdict::Trusted) {
+            result.Diagnostics.push_back(
+                "Signature Authenticode valide. Ce controle ne garantit pas, a lui seul, "
+                "que le fichier est fiable ou inoffensif.");
         } else if (signature.Verdict == SignatureVerdict::Unavailable ||
                    signature.Verdict == SignatureVerdict::FileMissing) {
             result.Diagnostics.push_back("Controle Authenticode indisponible (WinTrust " +
@@ -127,6 +139,122 @@ public:
     }
 
 private:
+    static size_t FindTextOffset(const std::vector<uint8_t>& data,
+                                 const std::string& text) {
+        const auto equalAscii = [](uint8_t left, char right) {
+            return std::tolower(static_cast<unsigned char>(left)) ==
+                std::tolower(static_cast<unsigned char>(right));
+        };
+        const auto ascii = std::search(data.begin(), data.end(), text.begin(), text.end(),
+            equalAscii);
+        size_t best = ascii == data.end() ? std::string::npos :
+            static_cast<size_t>(std::distance(data.begin(), ascii));
+
+        std::vector<uint8_t> utf16;
+        utf16.reserve(text.size() * 2);
+        for (unsigned char c : text) { utf16.push_back(c); utf16.push_back(0); }
+        const auto equalUtf16 = [](uint8_t left, uint8_t right) {
+            return right == 0 ? left == 0 :
+                std::tolower(static_cast<unsigned char>(left)) ==
+                std::tolower(static_cast<unsigned char>(right));
+        };
+        const auto wide = std::search(data.begin(), data.end(), utf16.begin(), utf16.end(),
+            equalUtf16);
+        if (wide != data.end()) {
+            const auto offset = static_cast<size_t>(std::distance(data.begin(), wide));
+            best = best == std::string::npos ? offset : (std::min)(best, offset);
+        }
+        return best;
+    }
+
+    static void CheckSuspiciousStrings(const std::vector<uint8_t>& data,
+                                       ModuleResult& result) {
+        ++result.ChecksRun;
+        struct StringRule {
+            const char* Id;
+            const char* Value;
+            DetectionCategory Category;
+            const char* Description;
+        };
+        static constexpr StringRule rules[] = {
+            {"STR-001", "VirtualAlloc", DetectionCategory::FILE_SUSPICIOUS_API, "API d'allocation memoire"},
+            {"STR-001", "VirtualAllocEx", DetectionCategory::FILE_SUSPICIOUS_API, "API d'allocation memoire distante"},
+            {"STR-001", "VirtualProtect", DetectionCategory::FILE_SUSPICIOUS_API, "API de modification des protections memoire"},
+            {"STR-001", "VirtualProtectEx", DetectionCategory::FILE_SUSPICIOUS_API, "API de protection memoire distante"},
+            {"STR-001", "NtAllocateVirtualMemory", DetectionCategory::FILE_SUSPICIOUS_API, "API native d'allocation memoire"},
+            {"STR-001", "NtProtectVirtualMemory", DetectionCategory::FILE_SUSPICIOUS_API, "API native de protection memoire"},
+            {"STR-001", "WriteProcessMemory", DetectionCategory::FILE_SUSPICIOUS_API, "Ecriture dans un processus distant"},
+            {"STR-001", "NtWriteVirtualMemory", DetectionCategory::FILE_SUSPICIOUS_API, "Ecriture native dans un processus distant"},
+            {"STR-001", "CreateRemoteThread", DetectionCategory::FILE_SUSPICIOUS_API, "Creation de thread distant"},
+            {"STR-001", "NtCreateThreadEx", DetectionCategory::FILE_SUSPICIOUS_API, "Creation native de thread"},
+            {"STR-001", "RtlCreateUserThread", DetectionCategory::FILE_SUSPICIOUS_API, "Creation de thread utilisateur"},
+            {"STR-001", "QueueUserAPC", DetectionCategory::FILE_SUSPICIOUS_API, "Mise en file d'un APC"},
+            {"STR-001", "SetThreadContext", DetectionCategory::FILE_SUSPICIOUS_API, "Modification du contexte d'un thread"},
+            {"STR-001", "OpenProcess", DetectionCategory::FILE_SUSPICIOUS_API, "Ouverture d'un processus"},
+            {"STR-001", "LoadLibrary", DetectionCategory::FILE_SUSPICIOUS_API, "Chargement dynamique de bibliotheque"},
+            {"STR-001", "GetProcAddress", DetectionCategory::FILE_SUSPICIOUS_API, "Resolution dynamique d'API"},
+            {"STR-001", "WinHttpOpen", DetectionCategory::FILE_SUSPICIOUS_API, "Client HTTP Windows"},
+            {"STR-001", "InternetOpen", DetectionCategory::FILE_SUSPICIOUS_API, "Client WinINet"},
+            {"STR-001", "URLDownloadToFile", DetectionCategory::FILE_SUSPICIOUS_API, "Telechargement de fichier"},
+            {"STR-003", "amsi.dll", DetectionCategory::FILE_SUSPICIOUS_DLL, "Reference a la bibliotheque AMSI"},
+            {"STR-002", "powershell.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Interpreteur PowerShell"},
+            {"STR-002", "cmd.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Interpreteur de commandes"},
+            {"STR-002", "rundll32.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Binaire Windows proxy rundll32"},
+            {"STR-002", "regsvr32.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Binaire Windows proxy regsvr32"},
+            {"STR-002", "mshta.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Hote Microsoft HTML"},
+            {"STR-002", "wscript.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Hote Windows Script"},
+            {"STR-002", "certutil.exe", DetectionCategory::FILE_SUSPICIOUS_COMMAND, "Outil de certificat et transfert"},
+            {"STR-004", "CurrentVersion\\Run", DetectionCategory::FILE_PERSISTENCE_INDICATOR, "Cle Run de demarrage automatique"},
+            {"STR-004", "schtasks", DetectionCategory::FILE_PERSISTENCE_INDICATOR, "Tache planifiee"},
+            {"STR-004", "CreateService", DetectionCategory::FILE_PERSISTENCE_INDICATOR, "Creation de service"},
+            {"STR-005", "lsass.exe", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Processus LSASS"},
+            {"STR-005", "MiniDumpWriteDump", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Creation d'un minidump"},
+            {"STR-005", "LsaUnprotectMemory", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Dechiffrement de secrets LSA"},
+            {"STR-005", "sekurlsa", DetectionCategory::FILE_CREDENTIAL_INDICATOR, "Marqueur de collecte d'identifiants"},
+            {"STR-006", "IsDebuggerPresent", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Detection de debogueur"},
+            {"STR-006", "CheckRemoteDebuggerPresent", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Detection de debogueur distant"},
+            {"STR-006", "NtQueryInformationProcess", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Interrogation native du processus"},
+            {"STR-006", "VMware", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Marqueur de machine virtuelle"},
+            {"STR-006", "VirtualBox", DetectionCategory::FILE_ANTI_ANALYSIS_INDICATOR, "Marqueur de machine virtuelle"}
+        };
+        std::map<std::string, size_t> observed;
+        for (const auto& rule : rules) {
+            const auto offset = FindTextOffset(data, rule.Value);
+            if (offset == std::string::npos) continue;
+            observed.emplace(rule.Value, offset);
+            char detail[512];
+            snprintf(detail, sizeof(detail),
+                "%s: \"%s\" at file offset 0x%zX (%s). "
+                "Cet indicateur contextuel doit etre corrobore.",
+                rule.Id, rule.Value, offset, rule.Description);
+            result.Alerts.emplace_back(Severity::INFO,
+                rule.Category, "Indicateur statique sensible observe", detail);
+        }
+
+        const auto has = [&observed](const char* value) {
+            return observed.find(value) != observed.end();
+        };
+        const bool memory = has("VirtualAlloc") || has("VirtualAllocEx") ||
+            has("NtAllocateVirtualMemory");
+        const bool write = has("WriteProcessMemory") || has("NtWriteVirtualMemory");
+        const bool remoteExecution = has("CreateRemoteThread") || has("NtCreateThreadEx") ||
+            has("RtlCreateUserThread") || has("QueueUserAPC") || has("SetThreadContext");
+        if (memory && write && remoteExecution) {
+            result.Alerts.emplace_back(Severity::MEDIUM,
+                DetectionCategory::FILE_INJECTION_CAPABILITY,
+                "Combinaison d'API compatible avec une injection de processus",
+                "CAP-001: allocation + ecriture distante + execution distante. "
+                "Cette combinaison augmente la confiance sans prouver une injection executee.");
+        }
+        if (has("lsass.exe") && has("MiniDumpWriteDump")) {
+            result.Alerts.emplace_back(Severity::MEDIUM,
+                DetectionCategory::FILE_CREDENTIAL_DUMPING_CAPABILITY,
+                "Combinaison compatible avec une collecte d'identifiants",
+                "CAP-002: cible LSASS + creation de minidump. "
+                "Une validation dynamique reste necessaire.");
+        }
+    }
+
     static bool ContainsBytes(const std::vector<uint8_t>& data,
                               const std::vector<uint8_t>& pattern) {
         return !pattern.empty() &&
