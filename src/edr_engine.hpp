@@ -173,6 +173,7 @@ public:
 
         int exitCode = 0;
         bool completedScan = !m_telemetry.Reports.empty();
+        int monitoringScans = 0;
         while (m_running) {
             auto report = ScanTarget(process.get(), pid, processName, openError);
             report.Print(m_config.Verbose);
@@ -181,8 +182,11 @@ public:
                 break;
             }
             completedScan = true;
+            ++monitoringScans;
 
-            if (m_config.MaxScans > 0 && report.ScanNumber >= m_config.MaxScans) {
+            // A --monitor pre-execution baseline may already exist in telemetry.
+            // MaxScans limits runtime samples, not that suspended baseline.
+            if (m_config.MaxScans > 0 && monitoringScans >= m_config.MaxScans) {
                 PrintColored(Color::Yellow,
                     "\n  [*] Maximum scan count (%d) reached\n", m_config.MaxScans);
                 break;

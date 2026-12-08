@@ -173,7 +173,7 @@ internal static class Program {
     }
 
     $monitorReport = Join-Path $scratch 'monitor.json'
-    & $exe --monitor $syscallFixture --args "smoke monitor" -i 100 -n 2 `
+    & $exe --monitor $syscallFixture --args "smoke monitor" -i 100 -n 20 `
         -m memory,syscall -o $monitorReport
     if ($LASTEXITCODE -ne 0) { throw 'Mode --monitor en echec.' }
     $monitorJson = Get-Content -LiteralPath $monitorReport -Raw | ConvertFrom-Json
