@@ -70,10 +70,11 @@ private:
         const auto pidText = std::to_wstring(pid);
         const auto filter =
             L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000]] and "
-            L"((System[EventID=7 or EventID=8 or EventID=10] and "
+            L"((System[EventID=8 or EventID=10] and "
             L"EventData[Data[@Name='TargetProcessId']='" + pidText + L"']) or "
-            L"(System[EventID=7] and EventData[Data[@Name='ProcessId']='" + pidText + L"']) or "
-            L"(System[EventID=25] and EventData[Data[@Name='ProcessId']='" + pidText + L"']))]";
+            L"(System[(EventID=1 or EventID=3 or EventID=7 or EventID=11 or "
+            L"EventID=12 or EventID=13 or EventID=14 or EventID=22 or EventID=25)] "
+            L"and EventData[Data[@Name='ProcessId']='" + pidText + L"']))]";
 
         const EventHandle query(EvtQuery(nullptr, L"Microsoft-Windows-Sysmon/Operational",
             filter.c_str(), EvtQueryChannelPath | EvtQueryReverseDirection), &EvtClose);
@@ -149,6 +150,30 @@ private:
         auto detail = "Sysmon event " + std::to_string(id.UInt16Val) +
             ", record " + std::to_string(recordId.UInt64Val);
         switch (id.UInt16Val) {
+            case 1: {
+                const auto image = EventField(record, L"Image");
+                const auto commandLine = EventField(record, L"CommandLine");
+                const auto parent = EventField(record, L"ParentImage");
+                if (!image.empty()) detail += ", image " + image;
+                if (!commandLine.empty()) detail += ", command line " + commandLine;
+                if (!parent.empty()) detail += ", parent " + parent;
+                result.Alerts.emplace_back(Severity::INFO,
+                    DetectionCategory::PROCESS_CREATE_EVENT,
+                    "Sysmon recorded target process creation", detail);
+                break;
+            }
+            case 3: {
+                const auto protocol = EventField(record, L"Protocol");
+                const auto destinationIp = EventField(record, L"DestinationIp");
+                const auto destinationPort = EventField(record, L"DestinationPort");
+                if (!protocol.empty()) detail += ", protocol " + protocol;
+                if (!destinationIp.empty()) detail += ", destination " + destinationIp;
+                if (!destinationPort.empty()) detail += ":" + destinationPort;
+                result.Alerts.emplace_back(Severity::INFO,
+                    DetectionCategory::NETWORK_CONNECT_EVENT,
+                    "Sysmon recorded a network connection", detail);
+                break;
+            }
             case 7:
                 if (const auto image = EventField(record, L"ImageLoaded"); !image.empty()) {
                     detail += ", image " + image;
@@ -156,6 +181,36 @@ private:
                 result.Alerts.emplace_back(Severity::INFO, DetectionCategory::MODULE_LOAD_EVENT,
                     "Sysmon a rapproche une image chargee du processus cible", detail);
                 break;
+            case 11: {
+                const auto target = EventField(record, L"TargetFilename");
+                if (!target.empty()) detail += ", file " + target;
+                result.Alerts.emplace_back(Severity::INFO,
+                    DetectionCategory::FILE_CREATE_EVENT,
+                    "Sysmon recorded file creation", detail);
+                break;
+            }
+            case 12:
+            case 13:
+            case 14: {
+                const auto object = EventField(record, L"TargetObject");
+                const auto eventType = EventField(record, L"EventType");
+                if (!eventType.empty()) detail += ", action " + eventType;
+                if (!object.empty()) detail += ", object " + object;
+                result.Alerts.emplace_back(Severity::INFO,
+                    DetectionCategory::REGISTRY_EVENT,
+                    "Sysmon recorded a registry change", detail);
+                break;
+            }
+            case 22: {
+                const auto queryName = EventField(record, L"QueryName");
+                const auto queryResults = EventField(record, L"QueryResults");
+                if (!queryName.empty()) detail += ", query " + queryName;
+                if (!queryResults.empty()) detail += ", results " + queryResults;
+                result.Alerts.emplace_back(Severity::INFO,
+                    DetectionCategory::DNS_QUERY_EVENT,
+                    "Sysmon recorded a DNS query", detail);
+                break;
+            }
             case 8:
                 if (const auto source = EventField(record, L"SourceImage"); !source.empty())
                     detail += ", source " + source;

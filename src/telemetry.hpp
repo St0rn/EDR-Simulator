@@ -93,6 +93,11 @@ enum class DetectionCategory {
     FILE_INJECTION_CAPABILITY,
     FILE_CREDENTIAL_DUMPING_CAPABILITY,
     MODULE_LOAD_EVENT,
+    PROCESS_CREATE_EVENT,
+    NETWORK_CONNECT_EVENT,
+    FILE_CREATE_EVENT,
+    REGISTRY_EVENT,
+    DNS_QUERY_EVENT,
 };
 
 inline const char* CategoryToString(DetectionCategory cat) {
@@ -143,6 +148,11 @@ inline const char* CategoryToString(DetectionCategory cat) {
         case DetectionCategory::FILE_INJECTION_CAPABILITY: return "ANTIVIRUS:INJECTION_CAPABILITY";
         case DetectionCategory::FILE_CREDENTIAL_DUMPING_CAPABILITY: return "ANTIVIRUS:CREDENTIAL_DUMPING_CAPABILITY";
         case DetectionCategory::MODULE_LOAD_EVENT: return "MODULE:SYSMON_IMAGE_LOAD";
+        case DetectionCategory::PROCESS_CREATE_EVENT: return "PROCESS:SYSMON_CREATE";
+        case DetectionCategory::NETWORK_CONNECT_EVENT: return "NETWORK:SYSMON_CONNECT";
+        case DetectionCategory::FILE_CREATE_EVENT: return "FILE:SYSMON_CREATE";
+        case DetectionCategory::REGISTRY_EVENT: return "REGISTRY:SYSMON_CHANGE";
+        case DetectionCategory::DNS_QUERY_EVENT: return "NETWORK:SYSMON_DNS";
     }
     return "UNKNOWN";
 }

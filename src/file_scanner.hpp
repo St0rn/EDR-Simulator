@@ -77,7 +77,10 @@ public:
 
         const auto data = ReadFileBytes(path);
         if (data.empty()) {
-            fileError = GetLastError() ? GetLastError() : ERROR_HANDLE_EOF;
+            // ReadFileBytes uses iostreams and does not define the Win32 last-error
+            // value. Do not call GetLastError here: it may contain an unrelated API
+            // failure from earlier work and would make diagnostics nondeterministic.
+            fileError = ERROR_HANDLE_EOF;
             result.Diagnostics.push_back("Fichier vide, trop volumineux ou lecture incomplete (Win32 " +
                 std::to_string(fileError) + ").");
             return result;

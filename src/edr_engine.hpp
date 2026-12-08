@@ -172,7 +172,7 @@ public:
         PrintColored(Color::Yellow, "  [*] Press Ctrl+C to stop\n\n");
 
         int exitCode = 0;
-        bool completedScan = false;
+        bool completedScan = !m_telemetry.Reports.empty();
         while (m_running) {
             auto report = ScanTarget(process.get(), pid, processName, openError);
             report.Print(m_config.Verbose);

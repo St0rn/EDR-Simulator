@@ -7,7 +7,8 @@ $help = (& $exe -h) -join [Environment]::NewLine
 if ($LASTEXITCODE -ne 0 -or $help -notmatch 'CybersecurIT' -or
     $help -notmatch 'St0rn' -or $help -notmatch '--scan' -or $help -notmatch '--compare' -or
     $help -notmatch '--rules' -or $help -notmatch '--modules' -or
-    $help -notmatch 'sysmon') {
+    $help -notmatch 'sysmon' -or $help -notmatch '--monitor' -or
+    $help -notmatch '--args') {
     throw 'Aide incomplete.'
 }
 
@@ -169,6 +170,17 @@ internal static class Program {
     if ($syscallJson.summary.deduplicated_alerts.category -notcontains 'SYSCALL:STUB' -or
         $syscallObservation -notmatch 'SYSC-005/SYSC-002') {
         throw 'Detection SYSC-002/SYSC-005 absente.'
+    }
+
+    $monitorReport = Join-Path $scratch 'monitor.json'
+    & $exe --monitor $syscallFixture --args "smoke monitor" -i 100 -n 2 `
+        -m memory,syscall -o $monitorReport
+    if ($LASTEXITCODE -ne 0) { throw 'Mode --monitor en echec.' }
+    $monitorJson = Get-Content -LiteralPath $monitorReport -Raw | ConvertFrom-Json
+    if (-not $monitorJson.continuous -or $monitorJson.scan_number -lt 2 -or
+        $monitorJson.modules.name -notcontains 'Antivirus statique' -or
+        $monitorJson.summary.deduplicated_alerts.category -notcontains 'SYSCALL:STUB') {
+        throw 'Rapport consolide --monitor incomplet.'
     }
 
     $fileComparison = Join-Path $scratch 'compare-files.json'

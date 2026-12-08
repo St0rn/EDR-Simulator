@@ -11,6 +11,7 @@ Crédit / Credit **St0rn**
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-2563EB?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![MSVC](https://img.shields.io/badge/MSVC-Build-7C3AED?style=for-the-badge&logo=visualstudio&logoColor=white)](https://visualstudio.microsoft.com/)
+[![GPLv3](https://img.shields.io/badge/License-GPLv3-16A34A?style=for-the-badge)](LICENSE)
 
 [🇫🇷 Français](#-français) · [🇬🇧 English](#-english) · [🎯 Détections / Detections](#-catalogue-des-détections--detection-catalog) · [📊 Score](#-evasion-score) · [🧪 Tests](#-tests-et-validation--testing-and-validation)
 
@@ -22,6 +23,8 @@ Crédit / Credit **St0rn**
 > **FR — `--scan` exécute réellement le fichier fourni.** Utilisez uniquement des binaires autorisés, dans un environnement Windows isolé et adapté. Le fichier sur disque est lu, mais n’est pas modifié.
 >
 > **EN — `--scan` actually executes the supplied file.** Only use authorized binaries in a suitable isolated Windows environment. The file on disk is read, but not modified.
+
+> **Licence — GPLv3.** Depuis le 8 décembre 2026, EDR-Simulator est distribué sous GPLv3 afin d’intégrer légalement des capacités inspirées de RedEdr. CybersecurIT et le crédit St0rn restent inchangés. Consultez [NOTICE.md](NOTICE.md). / Since December 8, 2026, EDR-Simulator is distributed under GPLv3 to legally integrate RedEdr-inspired capabilities. CybersecurIT and the St0rn credit remain unchanged.
 
 ## 🧭 Vue d’ensemble / Overview
 
@@ -50,7 +53,7 @@ flowchart LR
 |---|---|---|
 | 🔎 **Statique / Static** | Validation PE, SHA-256, règles locales, Authenticode, chaînes ASCII/UTF-16 et corrélations de capacités. | PE validation, SHA-256, local rules, Authenticode, ASCII/UTF-16 strings and capability correlations. |
 | 🧠 **Dynamique / Dynamic** | Mémoire, intégrité NTDLL/ETW/AMSI, threads, modules, syscalls, comportement, anti-débogage et piles. | Memory, NTDLL/ETW/AMSI integrity, threads, modules, syscalls, behavior, anti-debugging and call stacks. |
-| 📡 **Télémétrie / Telemetry** | Rapprochement Sysmon des événements 7, 8, 10 et 25 avec la cible. | Sysmon correlation of events 7, 8, 10 and 25 with the target. |
+| 📡 **Télémétrie / Telemetry** | Processus, réseau, images, fichiers, registre, DNS, accès interprocessus et tampering via Sysmon. | Process, network, image, file, registry, DNS, cross-process access and tampering through Sysmon. |
 | 📊 **Résultats / Results** | Déduplication, occurrences, premier/dernier horodatage et Evasion score explicable. | Deduplication, occurrence count, first/last timestamps and explainable Evasion score. |
 | ⚖️ **Comparaison / Compare** | Deux processus ou deux exécutables avec signaux communs, différences et delta de score. | Two processes or executables with shared signals, differences and score delta. |
 
@@ -90,6 +93,7 @@ En cas d’erreur du SDK, consultez [DIAGNOSTIC-SDK.md](DIAGNOSTIC-SDK.md).
 | Besoin | Commande | Fonctionnement |
 |---|---|---|
 | Scanner un exécutable | `edr_sim.exe --scan <chemin>` | Analyse statique, exécution et inspection dynamique ; dix modules et Sysmon par défaut. |
+| Surveiller une exécution | `edr_sim.exe --monitor <chemin>` | Lance la cible et consolide les scans ainsi que les événements Sysmon jusqu’à sa fin. |
 | Inspecter un processus | `edr_sim.exe <nom\|PID>` | Inspecte un processus actif ; Sysmon reste optionnel. |
 | Suivre un processus | `edr_sim.exe <nom\|PID> -c` | Répète le scan et consolide toute la session. |
 | Comparer deux processus | `edr_sim.exe --compare <A> <B>` | Accepte deux noms ou deux PID actifs. |
@@ -102,6 +106,7 @@ Le scan d’un fichier effectue les contrôles statiques, crée le processus sus
 ```cmd
 REM Scan complet et export JSON
 bin\edr_sim.exe --scan "C:\tests\exemple.exe" -o rapport.json
+bin\edr_sim.exe --monitor "C:\tests\exemple.exe" --args "--mode test" -i 1000 -o suivi.json
 
 REM Scan avec indicateurs locaux
 bin\edr_sim.exe --scan "C:\tests\exemple.exe" --rules regles.txt -o rapport.json
@@ -135,6 +140,8 @@ echo %ERRORLEVEL%
 |---|---|---|
 | `-h` | `--help` | Affiche l’aide, les modules et les codes de sortie. |
 | — | `--scan <exécutable>` | Analyse, exécute, inspecte puis termine la cible si nécessaire. |
+| — | `--monitor <exécutable>` | Lance et surveille la cible jusqu’à sa fin, `Ctrl+C` ou `-n`. |
+| — | `--args <arguments>` | Transmet une chaîne d’arguments à la cible lancée. |
 | — | `--compare <A> <B>` | Compare deux processus actifs ou deux exécutables. |
 | — | `--rules <fichier>` | Charge des règles locales `sha256:` et `hex:`. |
 | `-c` | `--continuous` | Répète le scan jusqu’à la fermeture ou `Ctrl+C`. |
@@ -203,6 +210,7 @@ For SDK issues, see [DIAGNOSTIC-SDK.md](DIAGNOSTIC-SDK.md).
 | Goal | Command | Behavior |
 |---|---|---|
 | Scan an executable | `edr_sim.exe --scan <path>` | Static analysis, execution and dynamic inspection; ten modules and Sysmon by default. |
+| Monitor an execution | `edr_sim.exe --monitor <path>` | Launches the target and consolidates scans and Sysmon events until exit. |
 | Inspect a process | `edr_sim.exe <name\|PID>` | Inspects an active process; Sysmon remains optional. |
 | Monitor a process | `edr_sim.exe <name\|PID> -c` | Repeats scans and consolidates the full session. |
 | Compare processes | `edr_sim.exe --compare <A> <B>` | Accepts two active process names or PIDs. |
@@ -215,6 +223,7 @@ A file scan first performs static checks, creates the process suspended for a ba
 ```cmd
 REM Full scan and JSON export
 bin\edr_sim.exe --scan "C:\tests\sample.exe" -o report.json
+bin\edr_sim.exe --monitor "C:\tests\sample.exe" --args "--mode test" -i 1000 -o monitoring.json
 
 REM Scan with local indicators
 bin\edr_sim.exe --scan "C:\tests\sample.exe" --rules rules.txt -o report.json
@@ -248,6 +257,8 @@ echo %ERRORLEVEL%
 |---|---|---|
 | `-h` | `--help` | Shows help, modules and exit codes. |
 | — | `--scan <executable>` | Analyzes, executes, inspects and terminates the target if needed. |
+| — | `--monitor <executable>` | Launches and monitors the target until exit, `Ctrl+C`, or `-n`. |
+| — | `--args <arguments>` | Passes an argument string to the launched target. |
 | — | `--compare <A> <B>` | Compares two active processes or two executables. |
 | — | `--rules <file>` | Loads local `sha256:` and `hex:` rules. |
 | `-c` | `--continuous` | Repeats scans until exit or `Ctrl+C`. |
@@ -377,12 +388,21 @@ La vérification examine la signature intégrée puis les catalogues Windows dis
 
 | | ID | Catégorie / Category | Signal FR / EN | Points |
 |---|---:|---|---|---:|
+| 🔵 | `1` | `PROCESS:SYSMON_CREATE` | Création, ligne de commande et parent / Creation, command line and parent | `0` |
+| 🔵 | `3` | `NETWORK:SYSMON_CONNECT` | Connexion réseau / Network connection | `0` |
 | 🔵 | `7` | `MODULE:SYSMON_IMAGE_LOAD` | Image chargée corrélée / Correlated image load | `0` |
 | 🔴 | `8` | `THREAD:INJECTION` | Thread interprocessus / Cross-process thread | `-50` |
 | 🔵 | `10` | `BEHAVIOR:PROCESS_ACCESS_EVENT` | Accès au processus / Process access | `0` |
+| 🔵 | `11` | `FILE:SYSMON_CREATE` | Création de fichier / File creation | `0` |
+| 🔵 | `12–14` | `REGISTRY:SYSMON_CHANGE` | Création ou modification du registre / Registry creation or change | `0` |
+| 🔵 | `22` | `NETWORK:SYSMON_DNS` | Requête DNS / DNS query | `0` |
 | 🔴 | `25` | `INTEGRITY:PROCESS_TAMPERING` | Altération de l’image / Process image tampering | `-50` |
 
 Le module lit `Microsoft-Windows-Sysmon/Operational`, rapproche le PID et l’heure de démarrage, et examine au plus 128 événements sur les dernières 24 heures. Sa couverture dépend de la configuration Sysmon et des droits de lecture. / The module reads `Microsoft-Windows-Sysmon/Operational`, correlates PID and process start time, and inspects up to 128 events from the previous 24 hours. Coverage depends on Sysmon configuration and log permissions. [Microsoft Sysmon](https://learn.microsoft.com/windows/security/operating-system-security/sysmon/sysmon-events)
+
+### Héritage RedEdr / RedEdr lineage
+
+La sélection des sources de télémétrie, l’enrichissement des événements par le contexte processus/modules et le déroulage de pile s’appuient sur l’architecture de [RedEdr par dobin](https://github.com/dobin/RedEdr). EDR-Simulator conserve une implémentation autonome C++17/MSVC : aucun driver, service PPL, contournement ELAM, injection KAPC ou hook intrusif n’est installé. Ces composants RedEdr nécessitent test-signing, WDK et une VM dédiée et ne sont donc pas activés par `--monitor`. / Telemetry-source selection, process/module event enrichment and stack walking build on RedEdr’s architecture. EDR-Simulator keeps a standalone C++17/MSVC implementation and installs no driver, PPL service, ELAM workaround, KAPC injection or intrusive hook.
 
 ---
 

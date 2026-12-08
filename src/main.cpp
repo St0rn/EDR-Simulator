@@ -40,6 +40,7 @@ void PrintUsage(const char* programName) {
     EDR::PrintColored(EDR::Color::White, "  UTILISATION\n");
     printf("    \"%s\" <nom|PID> [options]\n", programName);
     printf("    \"%s\" --scan <executable> [options]\n\n", programName);
+    printf("    \"%s\" --monitor <executable> [options]\n", programName);
     printf("    \"%s\" --compare <nom|PID-A> <nom|PID-B> [options]\n\n", programName);
 
     struct HelpOption {
@@ -49,6 +50,8 @@ void PrintUsage(const char* programName) {
     constexpr HelpOption options[] = {
         {"-h, --help", "Afficher cette aide"},
         {"--scan <executable>", "Analyser le fichier puis l’exécuter et inspecter son processus"},
+        {"--monitor <executable>", "Lancer puis surveiller l’exécutable jusqu’à sa fin"},
+        {"--args <arguments>", "Arguments transmis à l’exécutable lancé"},
         {"--compare <A> <B>", "Comparer deux processus actifs ou deux exécutables"},
         {"--rules <fichier>", "Charger des règles locales sha256: ou hex:"},
         {"-c, --continuous", "Répéter le scan"},
@@ -73,6 +76,7 @@ void PrintUsage(const char* programName) {
 
     EDR::PrintColored(EDR::Color::White, "\n  EXEMPLES\n");
     printf("    bin\\edr_sim.exe --scan C:\\tests\\exemple.exe -o rapport.json\n"
+           "    bin\\edr_sim.exe --monitor C:\\tests\\exemple.exe --args \"--mode test\" -i 1000\n"
            "    bin\\edr_sim.exe --compare 1234 5678 -o comparaison.json\n"
            "    bin\\edr_sim.exe notepad.exe -m memory -o scan.json\n"
            "    bin\\edr_sim.exe notepad.exe -c -i 3000 -n 5 -o suivi.txt\n"
@@ -325,10 +329,13 @@ int main(int argc, char* argv[]) {
     EDR::EngineConfig config;
     bool showHelp = false;
     bool fileMode = false;
+    bool monitorMode = false;
     bool compareMode = false;
     bool modulesSpecified = false;
+    bool intervalSpecified = false;
     bool compareFiles = false;
     std::string compareLeft, compareRight;
+    std::string launchArguments;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -342,6 +349,21 @@ int main(int argc, char* argv[]) {
             }
             fileMode = true;
             target = argv[++i];
+        } else if (arg == "--monitor") {
+            if (i + 1 == argc || argv[i + 1][0] == '-') {
+                EDR::PrintAlert("Indique le chemin de l’exécutable après --monitor.");
+                return 1;
+            }
+            fileMode = true;
+            monitorMode = true;
+            config.ContinuousMode = true;
+            target = argv[++i];
+        } else if (arg == "--args") {
+            if (i + 1 == argc) {
+                EDR::PrintAlert("Indique les arguments de la cible après --args.");
+                return 1;
+            }
+            launchArguments = argv[++i];
         } else if (arg == "--compare") {
             if (i + 2 >= argc || argv[i + 1][0] == '-' || argv[i + 2][0] == '-') {
                 EDR::PrintAlert("Indique deux noms ou PID après --compare.");
@@ -363,6 +385,7 @@ int main(int argc, char* argv[]) {
                 EDR::PrintAlert("L’intervalle doit être un nombre entier de millisecondes.");
                 return 1;
             }
+            intervalSpecified = true;
         } else if (arg == "-n" || arg == "--max-scans") {
             if (i + 1 == argc || !ParseInteger(argv[++i], config.MaxScans)) {
                 EDR::PrintAlert("Le nombre maximal de scans doit être un entier.");
@@ -396,6 +419,8 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (monitorMode && !intervalSpecified) config.ScanIntervalMs = 1000;
+
     if (config.ScanIntervalMs < 100 || config.ScanIntervalMs > 3600000 || config.MaxScans < 0) {
         EDR::PrintAlert("Invalid interval (100..3600000 ms) or scan count");
         return 1;
@@ -410,8 +435,12 @@ int main(int argc, char* argv[]) {
         }
         compareFiles = leftFile && rightFile;
     }
-    if (fileMode && config.ContinuousMode) {
+    if (fileMode && config.ContinuousMode && !monitorMode) {
         EDR::PrintAlert("--scan exécute un scan unique; --continuous cible un PID ou un nom actif.");
+        return 1;
+    }
+    if (!fileMode && !launchArguments.empty()) {
+        EDR::PrintAlert("--args s’utilise uniquement avec --scan ou --monitor.");
         return 1;
     }
     if (compareMode && (fileMode || config.ContinuousMode || !target.empty())) {
@@ -495,7 +524,8 @@ int main(int argc, char* argv[]) {
 
         STARTUPINFOA startup = {};
         startup.cb = sizeof(startup);
-        const std::string commandText = "\"" + target + "\"";
+        const std::string commandText = "\"" + target + "\"" +
+            (launchArguments.empty() ? std::string() : " " + launchArguments);
         std::vector<char> command(commandText.begin(), commandText.end());
         command.push_back('\0');
         const auto separator = target.find_last_of("\\/");
@@ -543,6 +573,7 @@ int main(int argc, char* argv[]) {
     snprintf(buf, sizeof(buf), "Target: %s (PID: %lu)", processName.c_str(), targetPid);
     EDR::PrintInfo(buf);
     snprintf(buf, sizeof(buf), "Mode: %s",
+        monitorMode ? "Executable Real-Time Monitoring" :
         config.ContinuousMode ? "Continuous Monitoring" : "Single Scan");
     EDR::PrintInfo(buf);
 
@@ -575,7 +606,24 @@ int main(int argc, char* argv[]) {
     signal(SIGBREAK, SignalHandler);
 
     int exitCode;
-    if (config.ContinuousMode) {
+    if (monitorMode) {
+        // Establish a complete pre-execution baseline while the main thread is
+        // suspended, then keep every subsequent observation in one session.
+        auto baseline = engine.RunScan(targetPid, processName);
+        SuppressDuplicateTargetSignature(baseline, staticResult, target);
+        baseline.ModuleResults.insert(baseline.ModuleResults.begin(), staticResult);
+        if (!engine.GetTelemetry().Reports.empty()) {
+            engine.GetTelemetry().Reports.back() = baseline;
+        }
+        ResumeThread(launched.hThread);
+        if (config.EnableAmsiMonitor) {
+            startupAmsi = MonitorAmsiDuringStartup(launched.hProcess, 1000);
+            if (startupAmsi.ChecksRun > 0 && !engine.GetTelemetry().Reports.empty()) {
+                MergeModuleResult(engine.GetTelemetry().Reports.back(), startupAmsi);
+            }
+        }
+        exitCode = engine.RunContinuous(targetPid, processName);
+    } else if (config.ContinuousMode) {
         exitCode = engine.RunContinuous(targetPid, processName);
     } else {
         EDR::ScanReport report;

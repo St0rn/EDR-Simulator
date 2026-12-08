@@ -1466,11 +1466,19 @@ public:
     ModuleResult Inspect(HANDLE hProcess, DWORD targetPid) {
         ModuleResult result("Call Stack Inspector");
         auto start = std::chrono::high_resolution_clock::now();
+        SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS |
+            SYMOPT_UNDNAME);
+        const bool symbolsInitialized = SymInitialize(hProcess, nullptr, TRUE) == TRUE;
+        if (!symbolsInitialized) {
+            result.Diagnostics.push_back("DbgHelp symbol initialization unavailable (Win32 " +
+                std::to_string(GetLastError()) + "); stack addresses are still validated.");
+        }
 
         // Inspect suspended thread contexts. Raw stack slots are deliberately not
         // treated as frames: doing so confuses ordinary data with return addresses.
         HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (hSnap == INVALID_HANDLE_VALUE) {
+            if (symbolsInitialized) SymCleanup(hProcess);
             auto end = std::chrono::high_resolution_clock::now();
             result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
             return result;
@@ -1505,31 +1513,46 @@ public:
                 CONTEXT ctx = {};
                 ctx.ContextFlags = CONTEXT_FULL;
                 if (GetThreadContext(hThread, &ctx)) {
-                    // Read the native instruction pointer.
-                    uint64_t rip = ctx.Rip;
-                    MEMORY_BASIC_INFORMATION memory = {};
-                    if (IsPrivateExecutableAddress(hProcess, rip, &memory)) {
-                        char detail[256];
-                        snprintf(detail, sizeof(detail),
-                            "Thread %lu RIP=0x%llX is in private executable memory "
-                            "(allocation 0x%p, protection 0x%lX)",
-                            te.th32ThreadID, (unsigned long long)rip,
-                            memory.AllocationBase, memory.Protect);
-
-                        result.Alerts.push_back(Alert(
-                            Severity::HIGH,
-                            DetectionCategory::CALLSTACK_UNBACKED,
-                            "Thread RIP is in unbacked private executable memory",
-                            detail, rip, te.th32ThreadID
-                        ));
-                        result.DetectionsFound++;
+                    STACKFRAME64 frame = {};
+                    frame.AddrPC.Offset = ctx.Rip;
+                    frame.AddrPC.Mode = AddrModeFlat;
+                    frame.AddrStack.Offset = ctx.Rsp;
+                    frame.AddrStack.Mode = AddrModeFlat;
+                    frame.AddrFrame.Offset = ctx.Rbp;
+                    frame.AddrFrame.Mode = AddrModeFlat;
+                    std::set<uint64_t> reportedAllocations;
+                    for (unsigned frameIndex = 0; frameIndex < 32; ++frameIndex) {
+                        const uint64_t programCounter = frame.AddrPC.Offset;
+                        if (!programCounter) break;
+                        MEMORY_BASIC_INFORMATION memory = {};
+                        if (IsPrivateExecutableAddress(hProcess, programCounter, &memory)) {
+                            const auto allocation = reinterpret_cast<uint64_t>(
+                                memory.AllocationBase);
+                            if (reportedAllocations.insert(allocation).second) {
+                                char detail[384];
+                                snprintf(detail, sizeof(detail),
+                                    "STACK-001: thread %lu frame #%u PC=0x%llX is in "
+                                    "private executable memory (allocation 0x%p, "
+                                    "protection 0x%lX)", te.th32ThreadID, frameIndex,
+                                    static_cast<unsigned long long>(programCounter),
+                                    memory.AllocationBase, memory.Protect);
+                                result.Alerts.emplace_back(Severity::HIGH,
+                                    DetectionCategory::CALLSTACK_UNBACKED,
+                                    "Unbacked executable frame in a walked call stack",
+                                    detail, programCounter, te.th32ThreadID);
+                                ++result.DetectionsFound;
+                            }
+                        }
+                        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, hProcess, hThread,
+                                &frame, &ctx, nullptr, SymFunctionTableAccess64,
+                                SymGetModuleBase64, nullptr)) break;
                     }
-
                 }
 
             } while (Thread32Next(hSnap, &te));
         }
         CloseHandle(hSnap);
+        if (symbolsInitialized) SymCleanup(hProcess);
 
         auto end = std::chrono::high_resolution_clock::now();
         result.ScanTimeMs = std::chrono::duration<double, std::milli>(end - start).count();
